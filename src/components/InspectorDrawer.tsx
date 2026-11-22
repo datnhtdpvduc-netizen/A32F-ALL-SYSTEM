@@ -353,7 +353,54 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 ATA {selectedLink.ata_chapters.join(', ')}
               </span>
             </div>
+
+            {selectedLink.protocol && (
+              <div className="flex items-center justify-between py-1 border-t border-[#1e293b]/60">
+                <span className="text-slate-400">Protocol / Bus</span>
+                <span className="font-mono text-sky-300 font-semibold">
+                  {selectedLink.protocol}
+                </span>
+              </div>
+            )}
+
+            {selectedLink.rate && (
+              <div className="flex items-center justify-between py-1 border-t border-[#1e293b]/60">
+                <span className="text-slate-400">Data Rate / Signal</span>
+                <span className="font-mono text-slate-200">
+                  {selectedLink.rate}
+                </span>
+              </div>
+            )}
           </div>
+
+          {/* Transmitted Signals & Operational Notes (from A320F VJC Engineering Schema) */}
+          {(selectedLink.signals || selectedLink.notes) && (
+            <div className="bg-[#090d16] border border-[#1e293b] rounded-md p-3 space-y-2 text-xs">
+              {selectedLink.label && (
+                <div className="text-xs font-mono font-bold text-sky-400">
+                  {selectedLink.label}
+                </div>
+              )}
+              {selectedLink.signals && selectedLink.signals.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] font-mono text-slate-400">
+                    TRANSMITTED PARAMETERS / SIGNALS
+                  </div>
+                  <ul className="space-y-1 text-[11px] text-slate-200 pl-3 list-disc">
+                    {selectedLink.signals.map((sig, i) => (
+                      <li key={i}>{sig}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {selectedLink.notes && (
+                <div className="pt-1.5 border-t border-[#1e293b]/70 text-[11px] text-amber-300/90 leading-relaxed">
+                  <span className="font-mono font-semibold text-amber-400">NOTE: </span>
+                  {selectedLink.notes}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Sample Connections: Pin-to-Pin & [via ...] Routing */}
           <div>

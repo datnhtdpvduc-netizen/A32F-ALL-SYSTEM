@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Search,
   Filter,
@@ -8,6 +8,9 @@ import {
   Eye,
   Database,
   ShieldCheck,
+  FolderGit2,
+  RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 import {
   ATA_CHAPTERS,
@@ -26,44 +29,45 @@ import {
 } from './utils/graphEngine';
 import { parseFlexibleAvionicsJson } from './utils/jsonSchemaParser';
 import { generateFullFsn321Dataset } from './utils/fullFsn321Generator';
+import {
+  getInitialGitHubConfig,
+  saveGitHubConfig,
+  SavedGitHubConfig,
+} from './config/githubSource';
+import { clearAllCachedDatasets } from './utils/datasetCache';
+import {
+  GitHubJsonFile,
+  GitHubLoadProgress,
+  loadAvionicsFromGitHubFolder,
+  loadAvionicsFromLocalRepoFolder,
+} from './utils/githubLoader';
 import { SchematicCanvas } from './components/SchematicCanvas';
 import { SwitchingPanel8VU } from './components/SwitchingPanel8VU';
 import { InspectorDrawer } from './components/InspectorDrawer';
+import { GitHubSourceModal } from './components/GitHubSourceModal';
 
 export default function App() {
-  // Static embedded FSN 321 Master Database (2,099 FINs & 55,573 Links across all ATA chapters)
-  // Automatically upgrades if /a320_fsn321_full_ata.json is committed in public/ directory
+  // Static embedded FSN 321 Master Database (fallback when no GitHub folder is configured)
   const [dataset, setDataset] = useState<AvionicsDataset>(() =>
     generateFullFsn321Dataset()
   );
   const [datasetVersionNote, setDatasetVersionNote] = useState<string>(
-    'Embedded Master DB · FSN 321 All-ATA (Read-Only)'
+    'Embedded Master DB · FSN 321 All-ATA'
   );
 
-  useEffect(() => {
-    let isMounted = true;
-    fetch('/a320_fsn321_full_ata.json')
-      .then((res) => {
-        if (!res.ok) throw new Error('No static public override file');
-        return res.json();
-      })
-      .then((rawJson) => {
-        if (!isMounted) return;
-        const { dataset: parsedData } = parseFlexibleAvionicsJson(rawJson);
-        if (parsedData.nodes.length > 0) {
-          setDataset(parsedData);
-          setDatasetVersionNote(
-            'Repository Static Master DB (a320_fsn321_full_ata.json)'
-          );
-        }
-      })
-      .catch(() => {
-        // Keep embedded Full FSN 321 dataset when no override file is in /public
-      });
-    return () => {
-      isMounted = false;
-    };
-  }, []);
+  // GitHub Folder Auto-Loader States
+  const [githubConfig, setGithubConfig] = useState<SavedGitHubConfig | null>(() =>
+    getInitialGitHubConfig()
+  );
+  const [isGitHubModalOpen, setIsGitHubModalOpen] = useState<boolean>(false);
+  const [githubFiles, setGithubFiles] = useState<GitHubJsonFile[]>([]);
+  const [loadedFilePaths, setLoadedFilePaths] = useState<string[]>([]);
+  const [resolvedBranch, setResolvedBranch] = useState<string | null>(null);
+  const [loadedFromCache, setLoadedFromCache] = useState<boolean>(false);
+  const [loadedFromRepoFolder, setLoadedFromRepoFolder] = useState<boolean>(false);
+  const [isGitHubLoading, setIsGitHubLoading] = useState<boolean>(false);
+  const [githubProgress, setGithubProgress] = useState<GitHubLoadProgress | null>(null);
+  const [githubError, setGithubError] = useState<string | null>(null);
 
   // Primary View & Navigation States
   const [viewMode, setViewMode] = useState<ViewMode>('ATA_CHAPTER');
@@ -94,6 +98,188 @@ export default function App() {
   });
 
   const [fitTriggerCounter, setFitTriggerCounter] = useState<number>(0);
+
+  // Applies a newly loaded dataset safely, auto-adjusting selected ATA & focused node if needed
+  const applyLoadedDataset = useCallback(
+    (newDataset: AvionicsDataset, versionNote: string) => {
+      setDataset(newDataset);
+      setDatasetVersionNote(versionNote);
+      setSelectedLinkId(null);
+
+      const nodeIds = new Set(newDataset.nodes.map((n) => n.id));
+      const fallbackNode =
+        newDataset.nodes.find((n) => n.type === 'COMPUTER') || newDataset.nodes[0] || null;
+
+      setFocusedNodeId((prev) => (prev && nodeIds.has(prev) ? prev : fallbackNode?.id ?? null));
+      setSelectedNodeId((prev) => (prev && nodeIds.has(prev) ? prev : fallbackNode?.id ?? null));
+
+      setSelectedAta((prevAta) => {
+        const hasInCurrent = newDataset.nodes.some((n) => matchesAtaChapter(n.ata, prevAta));
+        if (hasInCurrent) return prevAta;
+        let bestAta = prevAta;
+        let bestCount = 0;
+        for (const ch of ATA_CHAPTERS) {
+          let count = 0;
+          for (const n of newDataset.nodes) {
+            if (matchesAtaChapter(n.ata, ch.code)) count++;
+          }
+          if (count > bestCount) {
+            bestCount = count;
+            bestAta = ch.code;
+          }
+        }
+        return bestCount > 0 ? bestAta : 'ALL';
+      });
+
+      setFitTriggerCounter((c) => c + 1);
+    },
+    []
+  );
+
+  // Connects to a GitHub folder, scans .json / .json.gz files, and loads (with IndexedDB SHA cache)
+  const handleConnectAndLoadGitHub = useCallback(
+    async (config: SavedGitHubConfig, forceRefresh = false) => {
+      setIsGitHubLoading(true);
+      setGithubError(null);
+      setGithubProgress({
+        stage: 'scanning',
+        message: 'Đang kết nối GitHub...',
+        currentFileIndex: 0,
+        totalFiles: 0,
+        loadedBytes: 0,
+        totalBytes: 0,
+        percent: null,
+      });
+
+      try {
+        const result = await loadAvionicsFromGitHubFolder({
+          folderUrl: config.folderUrl,
+          loadMode: config.loadMode,
+          selectedFilePath: config.selectedFilePath,
+          forceRefresh,
+          onProgress: (p) => setGithubProgress(p),
+        });
+
+        const normalizedConfig: SavedGitHubConfig = {
+          folderUrl: config.folderUrl.trim(),
+          loadMode: config.loadMode,
+          selectedFilePath:
+            config.loadMode === 'single' ? result.loadedFiles[0]?.path : undefined,
+          autoLoad: true,
+        };
+
+        saveGitHubConfig(normalizedConfig);
+        setGithubConfig(normalizedConfig);
+        setGithubFiles(result.allFilesInFolder);
+        setLoadedFilePaths(result.loadedFiles.map((f) => f.path));
+        setResolvedBranch(result.resolvedBranch);
+        setLoadedFromCache(result.fromCache);
+        setLoadedFromRepoFolder(false);
+
+        applyLoadedDataset(result.dataset, result.summaryNote);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Không thể tải dữ liệu JSON từ GitHub.';
+        setGithubError(msg);
+      } finally {
+        setIsGitHubLoading(false);
+      }
+    },
+    [applyLoadedDataset]
+  );
+
+  const handleResetToEmbedded = useCallback(() => {
+    saveGitHubConfig(null);
+    setGithubConfig(null);
+    setGithubFiles([]);
+    setLoadedFilePaths([]);
+    setResolvedBranch(null);
+    setLoadedFromCache(false);
+    setLoadedFromRepoFolder(false);
+    setGithubError(null);
+    setGithubProgress(null);
+    applyLoadedDataset(
+      generateFullFsn321Dataset(),
+      'Embedded Master DB · FSN 321 All-ATA'
+    );
+  }, [applyLoadedDataset]);
+
+  const handleClearGitHubCache = useCallback(async () => {
+    await clearAllCachedDatasets();
+    setLoadedFromCache(false);
+  }, []);
+
+  // Auto-load on startup:
+  // Priority 1 = Configured Remote GitHub Folder (?gh= / localStorage / VITE_GITHUB_FOLDER_URL)
+  // Priority 2 = Repo Folder public/avionics-data/ (any .json or .json.gz placed there)
+  // Priority 3 = Legacy /a320_fsn321_full_ata.json in /public
+  // Priority 4 = Embedded FSN 321 Master DB
+  useEffect(() => {
+    let isMounted = true;
+    const initialGh = getInitialGitHubConfig();
+
+    if (initialGh && initialGh.autoLoad) {
+      handleConnectAndLoadGitHub(initialGh, false);
+      return () => {
+        isMounted = false;
+      };
+    }
+
+    const loadLocalSources = async () => {
+      try {
+        setIsGitHubLoading(true);
+        const repoResult = await loadAvionicsFromLocalRepoFolder({
+          onProgress: (p) => {
+            if (isMounted) setGithubProgress(p);
+          },
+        });
+        if (!isMounted) return;
+        if (repoResult && repoResult.dataset.nodes.length > 0) {
+          setLoadedFromRepoFolder(true);
+          setLoadedFromCache(repoResult.fromCache);
+          setGithubError(null);
+          applyLoadedDataset(repoResult.dataset, repoResult.summaryNote);
+          return;
+        }
+      } catch (err) {
+        if (isMounted) {
+          setGithubError(
+            err instanceof Error
+              ? err.message
+              : 'Lỗi đọc file JSON trong thư mục public/avionics-data/'
+          );
+        }
+      } finally {
+        if (isMounted) {
+          setIsGitHubLoading(false);
+          setGithubProgress(null);
+        }
+      }
+
+      // Legacy fallback: /a320_fsn321_full_ata.json
+      try {
+        const res = await fetch('/a320_fsn321_full_ata.json');
+        if (!res.ok) return;
+        const rawJson = await res.json();
+        if (!isMounted) return;
+        const { dataset: parsedData } = parseFlexibleAvionicsJson(rawJson);
+        if (parsedData.nodes.length > 0) {
+          applyLoadedDataset(
+            parsedData,
+            'Repository Static Master DB (a320_fsn321_full_ata.json)'
+          );
+        }
+      } catch {
+        // Keep embedded Full FSN 321 dataset when no file is present
+      }
+    };
+
+    loadLocalSources();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [handleConnectAndLoadGitHub, applyLoadedDataset]);
 
   // O(1) Graph Indexes memoized on dataset change
   const indexes = useMemo(() => buildGraphIndexes(dataset), [dataset]);
@@ -487,17 +673,29 @@ export default function App() {
         {/* LEFT COLUMN: Master DB Status, ATA Chapters Explorer, Anti-Clutter Controls & 8VU Switching Panel */}
         <aside className="w-[310px] shrink-0 bg-[#0b101d] border-r border-[#1e293b] flex flex-col h-full overflow-hidden">
           <div className="flex-1 overflow-y-auto p-3 space-y-3.5">
-            {/* Embedded Static Master Database Readout (Read-Only for Web Visitors) */}
+            {/* Master Database & GitHub Folder Auto-Loader Card */}
             <div className="p-2.5 rounded-md bg-[#090d16] border border-[#1e293b] space-y-2">
               <div className="flex items-center justify-between text-[11px] font-mono">
                 <span className="text-slate-300 font-semibold flex items-center gap-1.5">
                   <Database className="w-3.5 h-3.5 text-sky-400" />
                   AIRCRAFT FSN {dataset.aircraft_fsn}
                 </span>
-                <span className="text-[10px] text-emerald-400 flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" />
-                  LOCKED DB
-                </span>
+                {githubConfig ? (
+                  <span className="text-[10px] text-sky-400 flex items-center gap-1">
+                    <FolderGit2 className="w-3 h-3" />
+                    {loadedFromCache ? 'GH CACHED' : 'GITHUB LIVE'}
+                  </span>
+                ) : loadedFromRepoFolder ? (
+                  <span className="text-[10px] text-emerald-400 flex items-center gap-1">
+                    <FolderGit2 className="w-3 h-3" />
+                    {loadedFromCache ? 'REPO CACHED' : 'REPO FOLDER'}
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-emerald-400 flex items-center gap-1">
+                    <ShieldCheck className="w-3 h-3" />
+                    EMBEDDED DB
+                  </span>
+                )}
               </div>
               <div
                 className="text-[11px] text-slate-400 font-mono truncate"
@@ -505,6 +703,39 @@ export default function App() {
               >
                 {datasetVersionNote}
               </div>
+
+              {/* Inline GitHub Heavy-File Download Progress */}
+              {isGitHubLoading && githubProgress && (
+                <div className="p-2 rounded bg-[#0d1424] border border-sky-500/40 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-sky-300">
+                    <span className="truncate pr-2">{githubProgress.message}</span>
+                    {githubProgress.percent !== null && (
+                      <span className="font-bold shrink-0">{githubProgress.percent}%</span>
+                    )}
+                  </div>
+                  <div className="w-full h-1.5 bg-[#090d16] rounded overflow-hidden">
+                    <div
+                      className="h-full bg-sky-400 transition-all duration-150"
+                      style={{
+                        width: `${githubProgress.percent !== null ? githubProgress.percent : 35}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Inline GitHub Error Alert */}
+              {githubError && !isGitHubLoading && (
+                <button
+                  type="button"
+                  onClick={() => setIsGitHubModalOpen(true)}
+                  className="w-full p-2 rounded bg-red-950/40 border border-red-500/40 text-left text-[10px] text-red-200 flex items-start gap-1.5 hover:bg-red-950/60 transition-colors"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                  <span className="line-clamp-2">{githubError}</span>
+                </button>
+              )}
+
               <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono">
                 <div className="bg-[#0d1424] px-2 py-1 rounded border border-[#1e293b]">
                   <span className="text-slate-400">NODES: </span>
@@ -518,6 +749,29 @@ export default function App() {
                     {dataset.links.length.toLocaleString()}
                   </span>
                 </div>
+              </div>
+
+              {/* GitHub Folder Auto-Load Trigger Buttons */}
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setIsGitHubModalOpen(true)}
+                  className="flex-1 py-1.5 px-2.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 font-mono text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <FolderGit2 className="w-3.5 h-3.5" />
+                  {githubConfig ? 'Đổi Folder GitHub' : 'Load JSON từ GitHub'}
+                </button>
+                {githubConfig && (
+                  <button
+                    type="button"
+                    disabled={isGitHubLoading}
+                    onClick={() => handleConnectAndLoadGitHub(githubConfig, true)}
+                    title="Tải lại bản mới nhất từ GitHub (bỏ qua cache)"
+                    className="p-1.5 rounded border border-[#1e293b] bg-[#0d1424] hover:border-sky-500/50 text-slate-300 hover:text-sky-300 disabled:opacity-40 transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isGitHubLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -700,6 +954,23 @@ export default function App() {
           }}
         />
       </div>
+
+      {/* GitHub Folder Data Source Configuration Modal */}
+      <GitHubSourceModal
+        isOpen={isGitHubModalOpen}
+        onClose={() => setIsGitHubModalOpen(false)}
+        activeConfig={githubConfig}
+        detectedFiles={githubFiles}
+        loadedFilePaths={loadedFilePaths}
+        resolvedBranch={resolvedBranch}
+        fromCache={loadedFromCache}
+        isLoading={isGitHubLoading}
+        progress={githubProgress}
+        errorMessage={githubError}
+        onConnectAndLoad={handleConnectAndLoadGitHub}
+        onResetToEmbedded={handleResetToEmbedded}
+        onClearCache={handleClearGitHubCache}
+      />
     </div>
   );
 }
