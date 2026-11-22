@@ -1,0 +1,6 @@
+{
+  "name": "A320F Interactive Avionics & System Schematic (FSN 321)",
+  "description": "Interactive Airbus A320F (FSN 321) avionics & system wiring schematic analyzer with ATA chapter explorer, FIN focus trace mode, 8VU switching panel simulator, and 55k+ wire link engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
