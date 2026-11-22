@@ -1,4 +1,10 @@
-import { AvionicsDataset, AvionicsLink, AvionicsNode, SignalType } from '../types/avionics';
+import {
+  AvionicsDataset,
+  AvionicsLink,
+  AvionicsNode,
+  ChapterSummary,
+  SignalType,
+} from '../types/avionics';
 
 type AnyObj = Record<string, any>;
 
@@ -249,6 +255,26 @@ export function parseFlexibleAvionicsJson(parsed: unknown): {
   let fsn = 321;
   let defaultAta = '31';
   let formatNote = 'Standard nodes/links schema';
+  let extractedChapters: ChapterSummary[] | undefined;
+
+  if (isPlainObject(parsed) && Array.isArray(parsed.chapters)) {
+    const validChapters: ChapterSummary[] = [];
+    for (const item of parsed.chapters) {
+      if (isPlainObject(item) && (item.ata !== undefined || item.code !== undefined)) {
+        const ataCode = String(item.ata ?? item.code).trim();
+        if (!ataCode) continue;
+        validChapters.push({
+          ata: ataCode,
+          title: String(item.title ?? item.name ?? `ATA ${ataCode}`).trim(),
+          node_count: typeof item.node_count === 'number' ? item.node_count : undefined,
+          edge_count: typeof item.edge_count === 'number' ? item.edge_count : undefined,
+        });
+      }
+    }
+    if (validChapters.length > 0) {
+      extractedChapters = validChapters;
+    }
+  }
 
   if (isPlainObject(parsed) && isPlainObject(parsed.meta)) {
     fsn = Number(parsed.meta.fsn) || 321;
@@ -510,6 +536,7 @@ export function parseFlexibleAvionicsJson(parsed: unknown): {
       total_links: normalizedLinks.length,
       nodes: finalNodes,
       links: normalizedLinks,
+      chapters: extractedChapters,
     },
     detectedFormatNote: formatNote,
   };
@@ -571,6 +598,30 @@ export function mergeAvionicsDatasets(datasets: AvionicsDataset[]): AvionicsData
     }
   }
 
+  const chapterMap = new Map<string, ChapterSummary>();
+  for (const ds of datasets) {
+    if (!ds.chapters) continue;
+    for (const ch of ds.chapters) {
+      const existing = chapterMap.get(ch.ata);
+      if (!existing) {
+        chapterMap.set(ch.ata, { ...ch });
+      } else {
+        chapterMap.set(ch.ata, {
+          ata: ch.ata,
+          title: existing.title || ch.title,
+          node_count:
+            existing.node_count !== undefined || ch.node_count !== undefined
+              ? (existing.node_count || 0) + (ch.node_count || 0)
+              : undefined,
+          edge_count:
+            existing.edge_count !== undefined || ch.edge_count !== undefined
+              ? (existing.edge_count || 0) + (ch.edge_count || 0)
+              : undefined,
+        });
+      }
+    }
+  }
+
   const finalNodes = Array.from(nodeMap.values());
   return {
     aircraft_fsn: fsn,
@@ -578,6 +629,7 @@ export function mergeAvionicsDatasets(datasets: AvionicsDataset[]): AvionicsData
     total_links: mergedLinks.length,
     nodes: finalNodes,
     links: mergedLinks,
+    chapters: chapterMap.size > 0 ? Array.from(chapterMap.values()) : undefined,
   };
 }
 

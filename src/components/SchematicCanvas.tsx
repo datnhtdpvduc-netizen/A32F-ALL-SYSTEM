@@ -284,38 +284,45 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   const activeNodeFocus = hoveredNodeId || selectedNodeId;
   const activeLinkFocus = hoveredLinkId || selectedLinkId;
 
-  // Column Headers in Focus & Trace mode
+  // Column Headers in Focus & Trace mode (centered across multi-subcolumn spans)
   const columnAnnotations = useMemo(() => {
     if (viewMode !== 'FOCUS_TRACE' || !focusedNodeId) return null;
     const centerPos = posMap.get(focusedNodeId);
     if (!centerPos) return null;
 
-    let minInputY = -200;
-    let minOutputY = -200;
-    let inputX = -420;
-    let outputX = 420;
+    let minY = centerPos.y;
+    let minInputX = Infinity;
+    let maxInputRight = -Infinity;
+    let minOutputX = Infinity;
+    let maxOutputRight = -Infinity;
     let inputCount = 0;
     let outputCount = 0;
 
     for (const pn of positionedNodes) {
+      if (pn.y < minY) minY = pn.y;
       if (pn.columnRole === 'INPUT') {
         inputCount++;
-        if (pn.y < minInputY) minInputY = pn.y;
-        inputX = pn.x;
+        if (pn.x < minInputX) minInputX = pn.x;
+        if (pn.x + pn.width > maxInputRight) maxInputRight = pn.x + pn.width;
       } else if (pn.columnRole === 'OUTPUT') {
         outputCount++;
-        if (pn.y < minOutputY) minOutputY = pn.y;
-        outputX = pn.x;
+        if (pn.x < minOutputX) minOutputX = pn.x;
+        if (pn.x + pn.width > maxOutputRight) maxOutputRight = pn.x + pn.width;
       }
     }
 
-    const headerY = Math.min(minInputY, minOutputY, centerPos.y) - 54;
+    const headerY = minY - 54;
+    const inputX =
+      inputCount > 0 ? (minInputX + maxInputRight) / 2 - centerPos.width / 2 : -440;
+    const outputX =
+      outputCount > 0 ? (minOutputX + maxOutputRight) / 2 - centerPos.width / 2 : 440;
 
     return {
       headerY,
       inputX,
       centerX: centerPos.x,
       outputX,
+      headerWidth: centerPos.width,
       inputCount,
       outputCount,
     };
@@ -429,7 +436,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             <div
               style={{
                 transform: `translate3d(${columnAnnotations.inputX}px, ${columnAnnotations.headerY}px, 0)`,
-                width: 264,
+                width: columnAnnotations.headerWidth,
               }}
               className="absolute top-0 left-0 px-3 py-1.5 bg-[#0d1424] border border-[#1e293b] rounded text-center pointer-events-none"
             >
@@ -440,7 +447,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             <div
               style={{
                 transform: `translate3d(${columnAnnotations.centerX}px, ${columnAnnotations.headerY}px, 0)`,
-                width: 264,
+                width: columnAnnotations.headerWidth,
               }}
               className="absolute top-0 left-0 px-3 py-1.5 bg-sky-950/60 border border-sky-500/50 rounded text-center pointer-events-none"
             >
@@ -451,7 +458,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             <div
               style={{
                 transform: `translate3d(${columnAnnotations.outputX}px, ${columnAnnotations.headerY}px, 0)`,
-                width: 264,
+                width: columnAnnotations.headerWidth,
               }}
               className="absolute top-0 left-0 px-3 py-1.5 bg-[#0d1424] border border-[#1e293b] rounded text-center pointer-events-none"
             >

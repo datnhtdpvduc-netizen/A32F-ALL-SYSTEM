@@ -8,8 +8,8 @@ import {
   ViewMode,
 } from '../types/avionics';
 
-export const NODE_CARD_WIDTH = 264;
-export const NODE_CARD_HEIGHT = 96; // Explicitly >= 86px as requested (min-height: 86px)
+export const NODE_CARD_WIDTH = 268;
+export const NODE_CARD_HEIGHT = 104; // Guaranteed clearance for 2-line titles + port footer
 
 export interface GraphIndexes {
   nodeMap: Map<string, AvionicsNode>;
@@ -21,7 +21,7 @@ export interface GraphIndexes {
 
 /**
  * Builds O(1) lookup maps for nodes and adjacency lists.
- * Handles 2,099 nodes and 55,573 links in ~15-25ms without blocking UI renders.
+ * Handles 2,099+ nodes and 55,573+ links in ~15-25ms without blocking UI renders.
  */
 export function buildGraphIndexes(dataset: AvionicsDataset): GraphIndexes {
   const nodeMap = new Map<string, AvionicsNode>();
@@ -70,10 +70,10 @@ export function buildGraphIndexes(dataset: AvionicsDataset): GraphIndexes {
 }
 
 /**
- * Checks if a node belongs to a selected ATA filter code (supports "73-80" range for Engine FADEC).
+ * Checks if an ATA code belongs to a selected ATA filter code (supports "73-80" range for Engine FADEC).
  */
 export function matchesAtaChapter(nodeAta: string, selectedAta: string): boolean {
-  if (!selectedAta || selectedAta === 'ALL') return true;
+  if (!selectedAta || selectedAta === 'ALL' || selectedAta === 'ALL_FOCUS') return true;
   const cleanNodeAta = String(nodeAta || '').trim();
   if (selectedAta === '73-80') {
     if (cleanNodeAta === '73-80') return true;
@@ -83,10 +83,34 @@ export function matchesAtaChapter(nodeAta: string, selectedAta: string): boolean
   return cleanNodeAta === selectedAta || cleanNodeAta.startsWith(`${selectedAta}-`);
 }
 
+/**
+ * Checks if a link/edge carries the selected ATA chapter inside its ata_chapters array.
+ */
+export function linkMatchesAtaChapter(
+  link: AvionicsLink,
+  selectedAta: string,
+  nodeMap?: Map<string, AvionicsNode>
+): boolean {
+  if (!selectedAta || selectedAta === 'ALL' || selectedAta === 'ALL_FOCUS') return true;
+  if (link.ata_chapters && link.ata_chapters.length > 0) {
+    return link.ata_chapters.some((ch) => matchesAtaChapter(ch, selectedAta));
+  }
+  if (nodeMap) {
+    const src = nodeMap.get(link.source);
+    const tgt = nodeMap.get(link.target);
+    return Boolean(
+      (src && matchesAtaChapter(src.ata, selectedAta)) ||
+        (tgt && matchesAtaChapter(tgt.ata, selectedAta))
+    );
+  }
+  return false;
+}
+
 export interface LayoutResult {
   positionedNodes: PositionedNode[];
   visibleLinks: AvionicsLink[];
   totalChapterNodes: number;
+  totalChapterEdges: number;
   isClutterLimited: boolean;
   canvasBounds: {
     minX: number;
@@ -108,13 +132,13 @@ export interface LayoutParams {
   directionFilter: DirectionFilter;
   computersOnly: boolean;
   showAllChapterNodes: boolean;
-  maxFocusNeighbors: number;
+  maxFocusNeighbors: number; // 0 = show ALL connected Inputs & Outputs
 }
 
 /**
- * Computes anti-clutter node positions and active links for either:
- * 1) FOCUS_TRACE mode: 3-column signal flow (Inputs/BI Left -> Focused Center -> Outputs/BI Right)
- * 2) ATA_CHAPTER mode: Smart architectural tiers (Sensors/Inputs -> Core Computers -> Display/Actuators)
+ * Computes anti-clutter, non-overlapping per-column node positions and active links for either:
+ * 1) FOCUS_TRACE mode: Focused Computer in center, ALL Inputs on Left, ALL Outputs on Right
+ * 2) ATA_CHAPTER mode: Nodes belonging to or directly linked with the ATA chapter + edges containing that ATA in ata_chapters, with Y recalculated per column so boxes never overlap.
  */
 export function computeSchematicLayout(params: LayoutParams): LayoutResult {
   const {
@@ -143,48 +167,58 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
     const centerNode = nodeMap.get(focusedNodeId)!;
     const rawIncidentLinks = allLinksByNode.get(focusedNodeId) || [];
 
-    // Filter links by signal type, direction, and optional computersOnly filter
+    // Filter incident links by signal type, direction, and optional computersOnly filter
     const filteredIncidentLinks = rawIncidentLinks.filter((lnk) => {
       if (!linkPassesFilter(lnk)) return false;
       const otherId = lnk.source === focusedNodeId ? lnk.target : lnk.source;
+      if (otherId === focusedNodeId) return false;
       const otherNode = nodeMap.get(otherId);
       if (!otherNode) return false;
       if (computersOnly && otherNode.type !== 'COMPUTER') return false;
       return true;
     });
 
-    // Classify neighbors into Left Column (Inputs / BI) and Right Column (Outputs / BI)
-    // Note: For a neighbor linked to centerNode:
-    // - If link is UNI: source -> target. If neighbor === source, it's an INPUT (Left). If neighbor === target, it's an OUTPUT (Right).
-    // - If link is BI: bidirectional signal flow. To avoid duplicating the same DOM node ID twice while accurately showing Inputs/BI on Left and Outputs/BI on Right:
-    //   If link.source === neighbor (neighbor initiates/sources BI link to center), place on Left (Inputs / BI).
-    //   If link.target === neighbor (center initiates/sources BI link to neighbor), place on Right (Outputs / BI).
-    const leftMap = new Map<string, { node: AvionicsNode; wireSum: number }>();
-    const rightMap = new Map<string, { node: AvionicsNode; wireSum: number }>();
+    // Aggregate per-neighbor directional wire weights so each neighbor is cleanly placed on Left (Input) or Right (Output)
+    const neighborStats = new Map<
+      string,
+      { node: AvionicsNode; inWires: number; outWires: number; inCount: number; outCount: number }
+    >();
 
     for (const lnk of filteredIncidentLinks) {
-      const isCenterTarget: boolean = lnk.target === focusedNodeId;
-      const otherId: string = isCenterTarget ? lnk.source : lnk.target;
-      if (otherId === focusedNodeId) continue;
+      const isCenterTarget = lnk.target === focusedNodeId;
+      const otherId = isCenterTarget ? lnk.source : lnk.target;
       const otherNode = nodeMap.get(otherId);
       if (!otherNode) continue;
 
+      let stat = neighborStats.get(otherId);
+      if (!stat) {
+        stat = { node: otherNode, inWires: 0, outWires: 0, inCount: 0, outCount: 0 };
+        neighborStats.set(otherId, stat);
+      }
+
+      const w = lnk.wire_count || 1;
       if (isCenterTarget) {
-        // otherNode -> centerNode (UNI input or BI sourced from otherNode)
-        const existing = leftMap.get(otherId);
-        if (existing) {
-          existing.wireSum += lnk.wire_count || 1;
-        } else if (!rightMap.has(otherId)) {
-          leftMap.set(otherId, { node: otherNode, wireSum: lnk.wire_count || 1 });
-        }
+        stat.inWires += w;
+        stat.inCount += 1;
       } else {
-        // centerNode -> otherNode (UNI output or BI targeting otherNode)
-        const existing = rightMap.get(otherId);
-        if (existing) {
-          existing.wireSum += lnk.wire_count || 1;
-        } else if (!leftMap.has(otherId)) {
-          rightMap.set(otherId, { node: otherNode, wireSum: lnk.wire_count || 1 });
-        }
+        stat.outWires += w;
+        stat.outCount += 1;
+      }
+    }
+
+    const leftItems: { node: AvionicsNode; wireSum: number }[] = [];
+    const rightItems: { node: AvionicsNode; wireSum: number }[] = [];
+
+    for (const stat of neighborStats.values()) {
+      const totalW = stat.inWires + stat.outWires;
+      if (stat.inWires > stat.outWires) {
+        leftItems.push({ node: stat.node, wireSum: totalW });
+      } else if (stat.outWires > stat.inWires) {
+        rightItems.push({ node: stat.node, wireSum: totalW });
+      } else if (stat.inCount >= stat.outCount) {
+        leftItems.push({ node: stat.node, wireSum: totalW });
+      } else {
+        rightItems.push({ node: stat.node, wireSum: totalW });
       }
     }
 
@@ -196,11 +230,16 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
         return a.node.fin.localeCompare(b.node.fin);
       });
 
-    const totalNeighborsCount = leftMap.size + rightMap.size;
-    const perSideCap = Math.max(12, Math.floor(maxFocusNeighbors / 2));
+    const sortedLeft = sortNeighbors(leftItems);
+    const sortedRight = sortNeighbors(rightItems);
+    const totalNeighborsCount = sortedLeft.length + sortedRight.length;
 
-    const leftList = sortNeighbors(Array.from(leftMap.values())).slice(0, perSideCap);
-    const rightList = sortNeighbors(Array.from(rightMap.values())).slice(0, perSideCap);
+    // maxFocusNeighbors === 0 means show ALL connected Inputs & Outputs
+    const perSideCap =
+      maxFocusNeighbors > 0 ? Math.max(12, Math.floor(maxFocusNeighbors / 2)) : Infinity;
+
+    const leftList = sortedLeft.slice(0, perSideCap);
+    const rightList = sortedRight.slice(0, perSideCap);
 
     const activeNodeIds = new Set<string>([
       centerNode.id,
@@ -213,25 +252,26 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
     );
 
     const positionedNodes: PositionedNode[] = [];
-    const ROW_GAP = 22;
-    const COL_GAP = 420;
-    const SUB_COL_GAP = 295;
+    const ROW_GAP = 28;
+    const COL_GAP = 440;
+    const SUB_COL_GAP = NODE_CARD_WIDTH + 48;
 
-    // Helper to position a side column (splits into 2 sub-columns if > 9 nodes for compact vertical ratio)
+    // Position side columns cleanly with recalculated non-overlapping Y per column
     const positionSideColumn = (
       items: { node: AvionicsNode; wireSum: number }[],
       role: 'INPUT' | 'OUTPUT',
       baseX: number,
       expandDirection: -1 | 1
     ) => {
-      const maxPerCol = 9;
-      const numSubCols = Math.max(1, Math.ceil(items.length / maxPerCol));
+      if (items.length === 0) return;
+      const maxPerCol = items.length > 36 ? 14 : 10;
 
       items.forEach((item, idx) => {
         const subCol = Math.floor(idx / maxPerCol);
         const rowInCol = idx % maxPerCol;
         const itemsInThisCol = Math.min(maxPerCol, items.length - subCol * maxPerCol);
-        const colTotalHeight = itemsInThisCol * NODE_CARD_HEIGHT + Math.max(0, itemsInThisCol - 1) * ROW_GAP;
+        const colTotalHeight =
+          itemsInThisCol * NODE_CARD_HEIGHT + Math.max(0, itemsInThisCol - 1) * ROW_GAP;
 
         const x = baseX + expandDirection * subCol * SUB_COL_GAP;
         const y = -colTotalHeight / 2 + rowInCol * (NODE_CARD_HEIGHT + ROW_GAP);
@@ -272,22 +312,56 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
       positionedNodes,
       visibleLinks,
       totalChapterNodes: totalNeighborsCount + 1,
+      totalChapterEdges: filteredIncidentLinks.length,
       isClutterLimited: totalNeighborsCount > leftList.length + rightList.length,
       canvasBounds: calculateBounds(positionedNodes),
     };
   }
 
   // ==================== MODE 2: ATA CHAPTER VIEW ====================
-  // Filter nodes belonging to selected ATA chapter
+  // Step 1: Filter all edges whose ata_chapters contains selectedAta (and pass signal/direction filters)
+  const chapterEdges: AvionicsLink[] = [];
+  const edgeConnectedNodeWeights = new Map<string, { edgeCount: number; wireSum: number }>();
+
+  for (const link of dataset.links) {
+    if (!linkPassesFilter(link)) continue;
+    if (!linkMatchesAtaChapter(link, selectedAta, nodeMap)) continue;
+    if (!nodeMap.has(link.source) || !nodeMap.has(link.target)) continue;
+
+    chapterEdges.push(link);
+
+    const w = link.wire_count || 1;
+    const srcPrev = edgeConnectedNodeWeights.get(link.source);
+    edgeConnectedNodeWeights.set(link.source, {
+      edgeCount: (srcPrev?.edgeCount || 0) + 1,
+      wireSum: (srcPrev?.wireSum || 0) + w,
+    });
+
+    if (link.target !== link.source) {
+      const tgtPrev = edgeConnectedNodeWeights.get(link.target);
+      edgeConnectedNodeWeights.set(link.target, {
+        edgeCount: (tgtPrev?.edgeCount || 0) + 1,
+        wireSum: (tgtPrev?.wireSum || 0) + w,
+      });
+    }
+  }
+
+  // Step 2: Select nodes belonging to selectedAta OR directly connected by a chapterEdge
   const chapterCandidates = dataset.nodes.filter((n) => {
-    if (!matchesAtaChapter(n.ata, selectedAta)) return false;
     if (computersOnly && n.type !== 'COMPUTER') return false;
-    return true;
+    return matchesAtaChapter(n.ata, selectedAta) || edgeConnectedNodeWeights.has(n.id);
   });
 
-  // Sort by COMPUTER priority, then connection degree, then FIN
+  // Sort by COMPUTER priority, then native chapter wire/edge activity, then global degree, then FIN
   const sortedCandidates = [...chapterCandidates].sort((a, b) => {
     if (a.type !== b.type) return a.type === 'COMPUTER' ? -1 : 1;
+
+    const chA = edgeConnectedNodeWeights.get(a.id);
+    const chB = edgeConnectedNodeWeights.get(b.id);
+    const chScoreA = (chA?.edgeCount || 0) * 10 + (chA?.wireSum || 0);
+    const chScoreB = (chB?.edgeCount || 0) * 10 + (chB?.wireSum || 0);
+    if (chScoreB !== chScoreA) return chScoreB - chScoreA;
+
     const degA = degreeByNode.get(a.id);
     const degB = degreeByNode.get(b.id);
     const scoreA = (degA?.inDegree || 0) + (degA?.outDegree || 0);
@@ -296,110 +370,70 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
     return a.fin.localeCompare(b.fin);
   });
 
-  const TOP_LIMIT = 35;
+  const TOP_LIMIT = 40;
   const isClutterLimited = !showAllChapterNodes && sortedCandidates.length > TOP_LIMIT;
-  const primaryChapterNodes = showAllChapterNodes
+  const finalNodes = showAllChapterNodes
     ? sortedCandidates
     : sortedCandidates.slice(0, TOP_LIMIT);
 
-  const primaryIds = new Set(primaryChapterNodes.map((n) => n.id));
-
-  // Also include directly connected cross-ATA core computers so the schematic shows inter-system data flow
-  // (e.g., in ATA 31, show ADIRU 1FP1/2/3 and FMGC 1CA1/2 feeding DMC 1WT1/2/3 if within limit)
-  const crossAtaNeighbors = new Map<string, { node: AvionicsNode; weight: number }>();
-
-  for (const link of dataset.links) {
-    if (!linkPassesFilter(link)) continue;
-    const hasSrc = primaryIds.has(link.source);
-    const hasTgt = primaryIds.has(link.target);
-
-    if (hasSrc && !hasTgt) {
-      const other = nodeMap.get(link.target);
-      if (other && (!computersOnly || other.type === 'COMPUTER')) {
-        const prev = crossAtaNeighbors.get(other.id);
-        crossAtaNeighbors.set(other.id, { node: other, weight: (prev?.weight || 0) + link.wire_count });
-      }
-    } else if (!hasSrc && hasTgt) {
-      const other = nodeMap.get(link.source);
-      if (other && (!computersOnly || other.type === 'COMPUTER')) {
-        const prev = crossAtaNeighbors.get(other.id);
-        crossAtaNeighbors.set(other.id, { node: other, weight: (prev?.weight || 0) + link.wire_count });
-      }
-    }
-  }
-
-  // Pick top cross-ATA partner computers to fill up to TOP_LIMIT (or up to +10 if < 25 chapter nodes)
-  const remainingSlots = Math.max(0, (showAllChapterNodes ? 70 : TOP_LIMIT) - primaryChapterNodes.length);
-  const topCrossPartners = Array.from(crossAtaNeighbors.values())
-    .sort((a, b) => {
-      if (a.node.type !== b.node.type) return a.node.type === 'COMPUTER' ? -1 : 1;
-      return b.weight - a.weight;
-    })
-    .slice(0, Math.min(12, remainingSlots))
-    .map((item) => item.node);
-
-  const finalNodes = [...primaryChapterNodes, ...topCrossPartners];
   const finalNodeIds = new Set(finalNodes.map((n) => n.id));
 
-  const visibleLinks = dataset.links.filter(
-    (lnk) =>
-      linkPassesFilter(lnk) &&
-      finalNodeIds.has(lnk.source) &&
-      finalNodeIds.has(lnk.target)
+  // Step 3: Visible edges are strictly chapterEdges connecting the displayed nodes
+  const visibleLinks = chapterEdges.filter(
+    (lnk) => finalNodeIds.has(lnk.source) && finalNodeIds.has(lnk.target)
   );
 
-  // Organize finalNodes into functional signal-flow columns so Bezier curves flow cleanly left-to-right
-  // Column 0: Upstream / Cross-ATA Input Sources & Sensors
-  // Column 1: Core Acquisition / Processing Computers (e.g., SDAC, FWC, ADIRU, ELAC, FMGC)
-  // Column 2: Concentrator / Display Management Computers (e.g., DMC 1/2/3, FCDC, CFDIU, EGIU)
-  // Column 3: Cockpit Displays, Switching Panels & Actuators (e.g., PFD, ND, EWD, SD, MCDU)
+  // Step 4: Organize into clean columns (Inputs/Sensors -> Core Processing -> Hubs/Computers -> Outputs/Displays)
+  // and recalculate Y coordinates sequentially per column so boxes NEVER overlap.
+  const visInCount = new Map<string, number>();
+  const visOutCount = new Map<string, number>();
+  for (const lnk of visibleLinks) {
+    visOutCount.set(lnk.source, (visOutCount.get(lnk.source) || 0) + 1);
+    visInCount.set(lnk.target, (visInCount.get(lnk.target) || 0) + 1);
+  }
+
   const colBuckets: AvionicsNode[][] = [[], [], [], []];
 
   for (const node of finalNodes) {
     const isNativeAta = matchesAtaChapter(node.ata, selectedAta);
-    // Calculate in/out within visibleLinks
-    let visIn = 0;
-    let visOut = 0;
-    for (const lnk of visibleLinks) {
-      if (lnk.target === node.id) visIn++;
-      if (lnk.source === node.id) visOut++;
-    }
+    const visIn = visInCount.get(node.id) || 0;
+    const visOut = visOutCount.get(node.id) || 0;
 
     if (!isNativeAta) {
-      // Cross-ATA partner: put in Col 0 if it mainly sends into this ATA, or Col 3 if it receives
+      // Directly connected cross-ATA partner
       if (visOut >= visIn) {
         colBuckets[0].push(node);
       } else {
         colBuckets[3].push(node);
       }
     } else if (node.type === 'LRU') {
-      // LRUs that only send signals (like sensors, switching panel 18WT, ADM, SSTU) go to Col 0
       if (visOut > 0 && visIn === 0) {
         colBuckets[0].push(node);
       } else {
         colBuckets[3].push(node);
       }
     } else {
-      // Native COMPUTER: split between Col 1 (upstream/processing) and Col 2 (hub/output controller)
       const finUpper = node.fin.toUpperCase();
       const isDisplayOrConcentrator =
-        finUpper.startsWith('1WT') || // DMC 1/2/3
-        finUpper.startsWith('3CE') || // FCDC 1/2
-        finUpper.startsWith('21XU') || // EGIU 1/2
-        finUpper === '1TW' || // CFDIU
-        finUpper === '1TU'; // FDIMU
+        finUpper.startsWith('1WT') ||
+        finUpper.startsWith('3CE') ||
+        finUpper.startsWith('21XU') ||
+        finUpper === '1TW' ||
+        finUpper === '1TU';
 
       if (isDisplayOrConcentrator) {
         colBuckets[2].push(node);
+      } else if (typeof node.col === 'number' && node.col >= 1 && node.col <= 4) {
+        colBuckets[node.col - 1].push(node);
       } else {
         colBuckets[1].push(node);
       }
     }
   }
 
-  // Remove empty columns and balance oversized columns (> 9 items per column)
+  // Split tall columns into balanced sub-columns & recalculate Y per column to guarantee zero box overlap
   const balancedCols: { nodes: AvionicsNode[]; role: 'INPUT' | 'CENTER' | 'OUTPUT' | 'GRID' }[] = [];
-  const MAX_ROWS_PER_COL = 8;
+  const MAX_ROWS_PER_COL = finalNodes.length > 80 ? 12 : 9;
 
   colBuckets.forEach((bucket, bucketIdx) => {
     if (bucket.length === 0) return;
@@ -415,13 +449,14 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
   });
 
   const positionedNodes: PositionedNode[] = [];
-  const COL_SPACING = 365;
-  const ROW_SPACING = 24;
+  const COL_SPACING = NODE_CARD_WIDTH + 104; // 372px center-to-center (104px wire corridor)
+  const ROW_SPACING = 28; // Guaranteed vertical gap between boxes
   const totalColsWidth = Math.max(0, balancedCols.length - 1) * COL_SPACING;
 
   balancedCols.forEach((col, colIdx) => {
     const x = -totalColsWidth / 2 + colIdx * COL_SPACING;
-    const colHeight = col.nodes.length * NODE_CARD_HEIGHT + Math.max(0, col.nodes.length - 1) * ROW_SPACING;
+    const colHeight =
+      col.nodes.length * NODE_CARD_HEIGHT + Math.max(0, col.nodes.length - 1) * ROW_SPACING;
 
     col.nodes.forEach((node, rowIdx) => {
       const y = -colHeight / 2 + rowIdx * (NODE_CARD_HEIGHT + ROW_SPACING);
@@ -444,6 +479,7 @@ export function computeSchematicLayout(params: LayoutParams): LayoutResult {
     positionedNodes,
     visibleLinks,
     totalChapterNodes: chapterCandidates.length,
+    totalChapterEdges: chapterEdges.length,
     isClutterLimited,
     canvasBounds: calculateBounds(positionedNodes),
   };

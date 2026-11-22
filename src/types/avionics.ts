@@ -43,12 +43,20 @@ export interface AvionicsLink {
   backupTrigger?: string;
 }
 
+export interface ChapterSummary {
+  ata: string;
+  title: string;
+  node_count?: number;
+  edge_count?: number;
+}
+
 export interface AvionicsDataset {
   aircraft_fsn: number;
   total_nodes: number;
   total_links: number;
   nodes: AvionicsNode[];
   links: AvionicsLink[];
+  chapters?: ChapterSummary[];
 }
 
 export type ViewMode = 'ATA_CHAPTER' | 'FOCUS_TRACE';

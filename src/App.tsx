@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Filter,
@@ -11,6 +11,7 @@ import {
   FolderGit2,
   RefreshCw,
   AlertCircle,
+  ChevronDown,
 } from 'lucide-react';
 import {
   ATA_CHAPTERS,
@@ -25,6 +26,7 @@ import {
 import {
   buildGraphIndexes,
   computeSchematicLayout,
+  linkMatchesAtaChapter,
   matchesAtaChapter,
 } from './utils/graphEngine';
 import { parseFlexibleAvionicsJson } from './utils/jsonSchemaParser';
@@ -83,11 +85,13 @@ export default function App() {
   const [directionFilter, setDirectionFilter] = useState<DirectionFilter>('ALL');
   const [computersOnly, setComputersOnly] = useState<boolean>(false);
   const [showAllChapterNodes, setShowAllChapterNodes] = useState<boolean>(false);
-  const [maxFocusNeighbors, setMaxFocusNeighbors] = useState<number>(40);
+  // 0 = show ALL connected Inputs (Left) and Outputs (Right) in Focus Mode
+  const [maxFocusNeighbors, setMaxFocusNeighbors] = useState<number>(0);
 
   // Instant Search / FIN Trace Autocomplete
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isSearchFocused, setIsSearchFocused] = useState<boolean>(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // ATA 31 8VU Cockpit Switching Panel State
   const [switching8VU, setSwitching8VU] = useState<SwitchingPanel8VUState>({
@@ -114,21 +118,33 @@ export default function App() {
       setSelectedNodeId((prev) => (prev && nodeIds.has(prev) ? prev : fallbackNode?.id ?? null));
 
       setSelectedAta((prevAta) => {
-        const hasInCurrent = newDataset.nodes.some((n) => matchesAtaChapter(n.ata, prevAta));
-        if (hasInCurrent) return prevAta;
+        const hasEdgeInCurrent = newDataset.links.some((l) =>
+          linkMatchesAtaChapter(l, prevAta)
+        );
+        const hasNodeInCurrent = newDataset.nodes.some((n) =>
+          matchesAtaChapter(n.ata, prevAta)
+        );
+        if (hasEdgeInCurrent || hasNodeInCurrent) return prevAta;
+
+        const candidateAtas =
+          newDataset.chapters && newDataset.chapters.length > 0
+            ? newDataset.chapters.map((c) => c.ata)
+            : ATA_CHAPTERS.map((c) => c.code);
+
         let bestAta = prevAta;
         let bestCount = 0;
-        for (const ch of ATA_CHAPTERS) {
+        for (const ataCode of candidateAtas) {
+          if (ataCode === '00') continue;
           let count = 0;
-          for (const n of newDataset.nodes) {
-            if (matchesAtaChapter(n.ata, ch.code)) count++;
+          for (const l of newDataset.links) {
+            if (linkMatchesAtaChapter(l, ataCode)) count++;
           }
           if (count > bestCount) {
             bestCount = count;
-            bestAta = ch.code;
+            bestAta = ataCode;
           }
         }
-        return bestCount > 0 ? bestAta : 'ALL';
+        return bestCount > 0 ? bestAta : candidateAtas[0] || '31';
       });
 
       setFitTriggerCounter((c) => c + 1);
@@ -313,40 +329,137 @@ export default function App() {
     ]
   );
 
-  // Search autocomplete matches across all nodes (2,099+ nodes)
+  // Build dynamic ATA Chapters directory from JSON `chapters` array (with fallback to ATA_CHAPTERS)
+  // plus real-time edge & participating-node counts for every chapter.
+  const availableChapters = useMemo(() => {
+    const edgeCountByAta = new Map<string, number>();
+    const nodeSetByAta = new Map<string, Set<string>>();
+
+    for (const lnk of dataset.links) {
+      const atas = lnk.ata_chapters || [];
+      for (const rawAta of atas) {
+        const code = String(rawAta).trim();
+        if (!code) continue;
+        edgeCountByAta.set(code, (edgeCountByAta.get(code) || 0) + 1);
+        let ns = nodeSetByAta.get(code);
+        if (!ns) {
+          ns = new Set<string>();
+          nodeSetByAta.set(code, ns);
+        }
+        ns.add(lnk.source);
+        ns.add(lnk.target);
+      }
+    }
+
+    for (const n of dataset.nodes) {
+      const code = String(n.ata || '').trim();
+      if (!code) continue;
+      let ns = nodeSetByAta.get(code);
+      if (!ns) {
+        ns = new Set<string>();
+        nodeSetByAta.set(code, ns);
+      }
+      ns.add(n.id);
+    }
+
+    const baseList =
+      dataset.chapters && dataset.chapters.length > 0
+        ? dataset.chapters.map((ch) => ({
+            code: ch.ata,
+            title: ch.title,
+            shortTitle: ch.title,
+            fallbackEdgeCount: ch.edge_count,
+          }))
+        : ATA_CHAPTERS.map((ch) => ({
+            code: ch.code,
+            title: ch.title,
+            shortTitle: ch.shortTitle.replace(/^[0-9-]+\s+/, ''),
+            fallbackEdgeCount: undefined,
+          }));
+
+    return baseList.map((ch) => {
+      let edgeCount = edgeCountByAta.get(ch.code) ?? 0;
+      let nodeCount = nodeSetByAta.get(ch.code)?.size ?? 0;
+
+      if (ch.code === '73-80') {
+        const combinedNodes = new Set<string>();
+        edgeCount = 0;
+        for (let num = 73; num <= 80; num++) {
+          const s = String(num);
+          edgeCount += edgeCountByAta.get(s) || 0;
+          nodeSetByAta.get(s)?.forEach((id) => combinedNodes.add(id));
+        }
+        nodeCount = combinedNodes.size;
+      }
+
+      if (edgeCount === 0 && typeof ch.fallbackEdgeCount === 'number') {
+        edgeCount = ch.fallbackEdgeCount;
+      }
+
+      return {
+        code: ch.code,
+        title: ch.title,
+        shortTitle: ch.shortTitle,
+        edgeCount,
+        nodeCount,
+      };
+    });
+  }, [dataset.chapters, dataset.links, dataset.nodes]);
+
+  // Ranked FIN / Computer search autocomplete across ALL chapters (2,099+ nodes)
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
-    const results: AvionicsNode[] = [];
-    for (const node of dataset.nodes) {
-      if (
-        node.fin.toLowerCase().includes(q) ||
-        node.name.toLowerCase().includes(q) ||
-        node.sub_ata.toLowerCase().includes(q) ||
-        node.panel.toLowerCase().includes(q)
-      ) {
-        results.push(node);
-        if (results.length >= 16) break;
-      }
-    }
-    return results;
-  }, [dataset.nodes, searchQuery]);
+    const scored: { node: AvionicsNode; score: number }[] = [];
 
-  // Count nodes per ATA chapter for sidebar navigation
-  const ataChapterCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const ch of ATA_CHAPTERS) {
-      let c = 0;
-      for (const n of dataset.nodes) {
-        if (matchesAtaChapter(n.ata, ch.code)) c++;
+    for (const node of dataset.nodes) {
+      const finLow = node.fin.toLowerCase();
+      const nameLow = node.name.toLowerCase();
+      const subLow = node.sub_ata.toLowerCase();
+      const panelLow = node.panel.toLowerCase();
+
+      let score = 0;
+      if (finLow === q) score = 1000;
+      else if (finLow.startsWith(q)) score = 600;
+      else if (finLow.includes(q)) score = 350;
+      else if (nameLow.startsWith(q)) score = 300;
+      else if (nameLow.includes(q)) score = 200;
+      else if (panelLow.includes(q) || subLow.includes(q)) score = 100;
+
+      if (score > 0) {
+        if (node.type === 'COMPUTER') score += 120;
+        const deg = indexes.degreeByNode.get(node.id);
+        score += Math.min(80, (deg?.inDegree || 0) + (deg?.outDegree || 0));
+        scored.push({ node, score });
       }
-      counts.set(ch.code, c);
     }
-    return counts;
-  }, [dataset.nodes]);
+
+    scored.sort((a, b) => b.score - a.score || a.node.fin.localeCompare(b.node.fin));
+    return scored.slice(0, 18).map((s) => s.node);
+  }, [dataset.nodes, indexes.degreeByNode, searchQuery]);
 
   // Handlers
   const handleSelectAtaChapter = (ataCode: string) => {
+    if (ataCode === 'ALL_FOCUS') {
+      const targetId =
+        focusedNodeId && indexes.nodeMap.has(focusedNodeId)
+          ? focusedNodeId
+          : selectedNodeId && indexes.nodeMap.has(selectedNodeId)
+          ? selectedNodeId
+          : dataset.nodes.find((n) => n.type === 'COMPUTER')?.id || dataset.nodes[0]?.id || null;
+      if (targetId) {
+        setFocusedNodeId(targetId);
+        setSelectedNodeId(targetId);
+      }
+      setSelectedLinkId(null);
+      setViewMode('FOCUS_TRACE');
+      setFitTriggerCounter((c) => c + 1);
+      setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 40);
+      return;
+    }
+
     setSelectedAta(ataCode);
     setViewMode('ATA_CHAPTER');
     setShowAllChapterNodes(false);
@@ -381,8 +494,25 @@ export default function App() {
     return dataset.links.find((l) => l.id === selectedLinkId) || null;
   }, [dataset.links, selectedLinkId]);
 
-  // Featured quick-trace computers for instant one-click evaluation
-  const quickTraceFins = ['1WT1', '1FP1', '1CA1', '2CE1', '1WW1', '1WV1', '4000KS1'];
+  // Featured quick-trace computers (uses standard A320 core FINs if present, or top 6 Computers by connections)
+  const quickTraceFins = useMemo(() => {
+    const preferred = ['1FP1', '1CA1', '2CE1', '1WT1', '1WW1', '1WV1', '4000KS1'];
+    const matched = preferred.filter((fin) => indexes.nodeMap.has(fin));
+    if (matched.length > 0) return matched;
+    return [...dataset.nodes]
+      .filter((n) => n.type === 'COMPUTER')
+      .sort((a, b) => {
+        const dA = indexes.degreeByNode.get(a.id);
+        const dB = indexes.degreeByNode.get(b.id);
+        return (
+          (dB?.inDegree || 0) +
+          (dB?.outDegree || 0) -
+          ((dA?.inDegree || 0) + (dA?.outDegree || 0))
+        );
+      })
+      .slice(0, 6)
+      .map((n) => n.id);
+  }, [dataset.nodes, indexes.degreeByNode, indexes.nodeMap]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#090d16] text-slate-100 overflow-hidden">
@@ -488,103 +618,109 @@ export default function App() {
       </header>
 
       {/* ==================== SECONDARY WORKSPACE FILTER & SEARCH TOOLBAR ==================== */}
-      <div className="min-h-11 shrink-0 px-4 py-1.5 bg-[#0d1424] border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-3">
-        {/* Left: View Mode Switcher + FIN Search Bar + Quick FIN Jump */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Segmented View Mode Toggle */}
-          <div className="flex items-center p-0.5 bg-[#090d16] border border-[#1e293b] rounded">
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode('ATA_CHAPTER');
-                setFitTriggerCounter((c) => c + 1);
-              }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono font-medium rounded transition-colors whitespace-nowrap ${
-                viewMode === 'ATA_CHAPTER'
-                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
+      <div className="min-h-11 shrink-0 px-4 py-1.5 bg-[#0d1424] border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-2.5">
+        {/* Left: ATA Chapter Dropdown (from `chapters`) + Focus Mode Quick Search + Quick FIN Jump */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* ATA Chapter Selector Dropdown built from JSON `chapters` array */}
+          <div className="relative flex items-center">
+            <Layers className="w-3.5 h-3.5 text-sky-400 absolute left-2.5 pointer-events-none" />
+            <select
+              aria-label="Chọn chương ATA"
+              value={viewMode === 'FOCUS_TRACE' ? 'ALL_FOCUS' : selectedAta}
+              onChange={(e) => handleSelectAtaChapter(e.target.value)}
+              className="appearance-none pl-8 pr-7 py-1.5 bg-[#090d16] border border-[#1e293b] hover:border-sky-500/60 focus:border-sky-400 rounded text-xs font-mono text-slate-100 focus:outline-none max-w-[280px] truncate cursor-pointer"
             >
-              <Layers className="w-3.5 h-3.5" />
-              ATA Chapter View
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const targetId = focusedNodeId || selectedNodeId || '1WT1';
-                handleFocusTraceNode(targetId);
-              }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono font-medium rounded transition-colors whitespace-nowrap ${
-                viewMode === 'FOCUS_TRACE'
-                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-              Focus & Trace ({focusedNodeId || '1WT1'})
-            </button>
+              <option value="ALL_FOCUS">
+                All Chapters - Focus Search ({dataset.links.length.toLocaleString()} links)
+              </option>
+              {availableChapters.map((ch) => (
+                <option key={ch.code} value={ch.code}>
+                  ATA {ch.code} — {ch.title}
+                  {ch.edgeCount > 0 ? ` (${ch.edgeCount.toLocaleString()} links)` : ''}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 pointer-events-none" />
           </div>
 
-          {/* FIN / Equipment Search with Instant Dropdown */}
-          <div className="relative w-64">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+          {/* Quick Search by FIN or Computer Name (Focus Mode) */}
+          <div className="relative w-72">
+            <Search className="w-3.5 h-3.5 text-sky-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
+              ref={searchInputRef}
               type="text"
               value={searchQuery}
               onFocus={() => setIsSearchFocused(true)}
               onBlur={() => setTimeout(() => setIsSearchFocused(false), 180)}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search FIN (1FP1, 1WT1, 2CE1)..."
-              className="w-full pl-8 pr-3 py-1 bg-[#090d16] border border-[#1e293b] focus:border-sky-400 rounded text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searchMatches.length > 0) {
+                  e.preventDefault();
+                  handleFocusTraceNode(searchMatches[0].id);
+                }
+              }}
+              placeholder="Focus FIN / Computer (1FP1, 1CA1, 2CE1, 1WT1)..."
+              className="w-full pl-8 pr-3 py-1.5 bg-[#090d16] border border-[#1e293b] focus:border-sky-400 rounded text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none"
             />
 
             {isSearchFocused && searchMatches.length > 0 && (
-              <div className="absolute left-0 top-full mt-1 w-80 max-h-80 overflow-y-auto bg-[#0d1424] border border-sky-500/50 rounded-md shadow-2xl z-50 divide-y divide-[#1e293b]">
-                {searchMatches.map((node) => (
-                  <button
-                    key={node.id}
-                    type="button"
-                    onMouseDown={() => handleFocusTraceNode(node.id)}
-                    className="w-full px-3 py-2 text-left hover:bg-sky-500/15 transition-colors flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-mono text-xs">
-                        <span className="font-bold text-sky-400">{node.fin}</span>
-                        <span className="text-slate-600">·</span>
-                        <span className="text-[10px] text-slate-300">
-                          ATA {node.sub_ata}
-                        </span>
-                        <span className="text-slate-600">·</span>
-                        <span className="text-[10px] text-amber-400">{node.type}</span>
+              <div className="absolute left-0 top-full mt-1 w-96 max-h-80 overflow-y-auto bg-[#0d1424] border border-sky-500/50 rounded-md shadow-2xl z-50 divide-y divide-[#1e293b]">
+                {searchMatches.map((node) => {
+                  const deg = indexes.degreeByNode.get(node.id);
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      onMouseDown={() => handleFocusTraceNode(node.id)}
+                      className="w-full px-3 py-2 text-left hover:bg-sky-500/15 transition-colors flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-mono text-xs">
+                          <span className="font-bold text-sky-400">{node.fin}</span>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-[10px] text-slate-300">
+                            ATA {node.sub_ata}
+                          </span>
+                          <span className="text-slate-600">·</span>
+                          <span
+                            className={`text-[10px] ${
+                              node.type === 'COMPUTER' ? 'text-sky-300 font-semibold' : 'text-amber-400'
+                            }`}
+                          >
+                            {node.type}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-200 truncate">
+                          {node.name}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-200 truncate">
-                        {node.name}
+                      <div className="text-right shrink-0 font-mono">
+                        <div className="text-[10px] text-sky-400">Focus →</div>
+                        <div className="text-[9px] text-slate-400">
+                          IN:{deg?.inDegree ?? 0} / OUT:{deg?.outDegree ?? 0}
+                        </div>
                       </div>
-                    </div>
-                    <span className="text-[10px] font-mono text-sky-400 shrink-0">
-                      Trace →
-                    </span>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          {/* Quick Trace FIN Shortcuts */}
-          <div className="hidden xl:flex items-center gap-1 text-[11px] font-mono">
-            <span className="text-slate-400 mr-1">TRACE:</span>
+          {/* Quick Focus Computer Shortcuts */}
+          <div className="hidden lg:flex items-center gap-1 text-[11px] font-mono">
+            <span className="text-slate-400 mr-0.5">FOCUS:</span>
             {quickTraceFins.map((fin) => {
-              if (!indexes.nodeMap.has(fin)) return null;
               const isFocused = viewMode === 'FOCUS_TRACE' && focusedNodeId === fin;
               return (
                 <button
                   key={fin}
                   type="button"
                   onClick={() => handleFocusTraceNode(fin)}
-                  className={`px-2 py-0.5 rounded border transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1 rounded border transition-colors whitespace-nowrap ${
                     isFocused
                       ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
-                      : 'bg-[#090d16] text-slate-300 border-[#1e293b] hover:border-slate-600'
+                      : 'bg-[#090d16] text-slate-300 border-[#1e293b] hover:border-sky-500/60 hover:text-sky-300'
                   }`}
                 >
                   {fin}
@@ -791,10 +927,11 @@ export default function App() {
                   <div className="text-slate-400 leading-snug">
                     Showing top{' '}
                     <span className="font-mono text-white font-semibold">
-                      {showAllChapterNodes ? 'ALL' : '35'}
+                      {showAllChapterNodes ? 'ALL' : '40'}
                     </span>{' '}
-                    core computers/LRUs for ATA {selectedAta} ({layoutResult.totalChapterNodes}{' '}
-                    matching chapter nodes).
+                    nodes &amp; {layoutResult.visibleLinks.length.toLocaleString()} /{' '}
+                    {layoutResult.totalChapterEdges.toLocaleString()} ATA {selectedAta} edges (
+                    {layoutResult.totalChapterNodes} matching nodes).
                   </div>
                   <div className="flex items-center gap-1.5 pt-1">
                     <button
@@ -807,7 +944,7 @@ export default function App() {
                       }`}
                     >
                       <Eye className="w-3 h-3" />
-                      {showAllChapterNodes ? 'Cap at Top 35' : 'Show All in ATA'}
+                      {showAllChapterNodes ? 'Cap at Top 40' : 'Show All in ATA'}
                     </button>
                     <button
                       type="button"
@@ -825,24 +962,30 @@ export default function App() {
               ) : (
                 <div className="space-y-1.5 text-[11px]">
                   <div className="text-slate-400 leading-snug">
-                    Tracing <span className="font-mono text-sky-400 font-bold">{focusedNodeId}</span>{' '}
-                    with {layoutResult.positionedNodes.length - 1} connected Input/Output peers.
+                    Focus Mode:{' '}
+                    <span className="font-mono text-sky-400 font-bold">{focusedNodeId}</span>{' '}
+                    centered with {Math.max(0, layoutResult.positionedNodes.length - 1)} connected
+                    Input/Output peers ({layoutResult.visibleLinks.length} links).
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono pt-1">
-                    <span className="text-slate-400">MAX PEERS CAP:</span>
+                    <span className="text-slate-400">PEERS LIMIT:</span>
                     <div className="flex items-center gap-1">
-                      {[24, 40, 80].map((cap) => (
+                      {[
+                        { value: 0, label: 'ALL' },
+                        { value: 40, label: '40' },
+                        { value: 80, label: '80' },
+                      ].map((opt) => (
                         <button
-                          key={cap}
+                          key={opt.value}
                           type="button"
-                          onClick={() => setMaxFocusNeighbors(cap)}
+                          onClick={() => setMaxFocusNeighbors(opt.value)}
                           className={`px-2 py-0.5 rounded border ${
-                            maxFocusNeighbors === cap
+                            maxFocusNeighbors === opt.value
                               ? 'bg-sky-500/20 border-sky-500/50 text-sky-300 font-bold'
                               : 'bg-[#0d1424] border-[#1e293b] text-slate-400'
                           }`}
                         >
-                          {cap}
+                          {opt.label}
                         </button>
                       ))}
                     </div>
@@ -851,19 +994,40 @@ export default function App() {
               )}
             </div>
 
-            {/* ATA Chapters Navigation Directory */}
+            {/* ATA Chapters Navigation Directory (dynamically driven by `chapters` array) */}
             <div>
               <div className="flex items-center justify-between px-1 mb-1.5">
                 <span className="text-[11px] font-mono font-semibold text-slate-300">
-                  ATA CHAPTERS (FSN 321)
+                  ATA CHAPTERS ({availableChapters.length})
                 </span>
-                <span className="text-[10px] font-mono text-slate-500">SELECT TO FILTER</span>
+                <span className="text-[10px] font-mono text-slate-500">NODES / LINKS</span>
               </div>
 
               <div className="space-y-1">
-                {ATA_CHAPTERS.map((ch) => {
+                <button
+                  type="button"
+                  onClick={() => handleSelectAtaChapter('ALL_FOCUS')}
+                  className={`w-full px-2.5 py-2 rounded text-left transition-colors flex items-center justify-between gap-2 border ${
+                    viewMode === 'FOCUS_TRACE'
+                      ? 'bg-sky-500/15 border-sky-400 text-white'
+                      : 'bg-[#090d16] border-[#1e293b] text-slate-300 hover:bg-[#0d1424] hover:border-slate-700'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <Crosshair className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span className="font-mono text-xs font-bold text-sky-300 truncate">
+                        All Chapters - Focus Search
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                      Tìm nhanh FIN / Computer trên toàn bộ {dataset.links.length.toLocaleString()} đường dây
+                    </div>
+                  </div>
+                </button>
+
+                {availableChapters.map((ch) => {
                   const isSelected = viewMode === 'ATA_CHAPTER' && selectedAta === ch.code;
-                  const count = ataChapterCounts.get(ch.code) || 0;
                   return (
                     <button
                       key={ch.code}
@@ -877,20 +1041,21 @@ export default function App() {
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-xs font-bold text-sky-400">
+                          <span className="font-mono text-xs font-bold text-sky-400 shrink-0">
                             ATA {ch.code}
                           </span>
                           <span className="text-xs font-medium truncate">
-                            {ch.shortTitle.replace(/^[0-9-]+\s+/, '')}
+                            {ch.shortTitle}
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-400 truncate mt-0.5">
                           {ch.title}
                         </div>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-400 shrink-0">
-                        {count}
-                      </span>
+                      <div className="font-mono text-[10px] text-right shrink-0">
+                        <div className="text-slate-200 font-semibold">{ch.nodeCount}</div>
+                        <div className="text-sky-400/80">{ch.edgeCount.toLocaleString()}w</div>
+                      </div>
                     </button>
                   );
                 })}
