@@ -4,6 +4,7 @@ import {
   AvionicsNode,
   ChapterSummary,
   SignalType,
+  StructuredAwlWire,
 } from '../types/avionics';
 
 type AnyObj = Record<string, any>;
@@ -100,15 +101,24 @@ function normalizeNode(raw: AnyObj, fallbackKey?: string, defaultAta = '31'): Av
       fin
     );
 
+  const nodeAtaChapters: string[] | undefined = Array.isArray(raw.ata_chapters)
+    ? raw.ata_chapters.map((a: unknown) => String(a).trim()).filter(Boolean)
+    : undefined;
+
   return {
     id,
     fin,
     name,
     ata,
     sub_ata,
+    ata_chapters: nodeAtaChapters,
     zone: rawZone,
     panel: rawPanel,
     type: isComputer ? 'COMPUTER' : 'LRU',
+    pnr: raw.pnr ? String(raw.pnr).trim() : undefined,
+    manuals: raw.manuals ? String(raw.manuals).trim() : undefined,
+    connector_pn: raw.connector_pn ? String(raw.connector_pn).trim() : undefined,
+    contact_pn: raw.contact_pn ? String(raw.contact_pn).trim() : undefined,
     category: raw.category ? String(raw.category) : undefined,
     col: typeof raw.col === 'number' ? raw.col : undefined,
     x: typeof raw.x === 'number' ? raw.x : undefined,
@@ -118,6 +128,73 @@ function normalizeNode(raw: AnyObj, fallbackKey?: string, defaultAta = '31'): Av
     power: raw.power ? String(raw.power) : undefined,
     emerConfig: raw.emerConfig ? String(raw.emerConfig) : undefined,
     description: raw.description ? String(raw.description) : undefined,
+  };
+}
+
+function normalizeStructuredWire(
+  item: AnyObj,
+  defaultSource?: string,
+  defaultTarget?: string,
+  defaultWireType = 'CF'
+): StructuredAwlWire | null {
+  const fromFin = String(
+    item.from_fin ?? item.source_fin ?? item.source ?? item.fin_a ?? defaultSource ?? ''
+  ).trim();
+  const toFin = String(
+    item.to_fin ?? item.target_fin ?? item.target ?? item.fin_b ?? defaultTarget ?? ''
+  ).trim();
+  const wireNumber = String(
+    item.wire_number ?? item.wire ?? item.wire_no ?? item.id ?? ''
+  ).trim();
+
+  if (!wireNumber && (!fromFin || !toFin)) return null;
+
+  const viaArr: string[] = Array.isArray(item.via)
+    ? item.via.map(String).filter(Boolean)
+    : typeof item.via === 'string' && item.via.trim()
+    ? item.via
+        .split(/->|→|,/)
+        .map((s: string) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const fPin = String(
+    item.from_pin ?? item.source_pin ?? item.pin_a ?? item.contact_a ?? item.from_contact ?? ''
+  ).trim();
+  const tPin = String(
+    item.to_pin ?? item.target_pin ?? item.pin_b ?? item.contact_b ?? item.to_contact ?? ''
+  ).trim();
+
+  const wirePnRaw = item.wire_pn ?? item.wire_part_number ?? item.wirePartNumber;
+  const fromContactRaw =
+    item.from_contact_pn ?? item.contact_pn_a ?? item.from_contact_part_number;
+  const toContactRaw =
+    item.to_contact_pn ?? item.contact_pn_b ?? item.to_contact_part_number;
+  const diagramRaw = item.diagram_ref ?? item.awm_ref ?? item.diagramRef;
+
+  return {
+    wire_number: wireNumber || 'WIRE',
+    color: item.color ? String(item.color).trim() : undefined,
+    wire_type: String(item.wire_type ?? item.type ?? defaultWireType).trim(),
+    gauge: item.gauge !== undefined && item.gauge !== null && String(item.gauge).trim() !== ''
+      ? String(item.gauge).trim()
+      : undefined,
+    wire_pn: wirePnRaw ? String(wirePnRaw).trim() : undefined,
+    length: item.length !== undefined && item.length !== null && String(item.length).trim() !== ''
+      ? String(item.length).trim()
+      : undefined,
+    route: item.route ? String(item.route).trim() : undefined,
+    diagram_ref: diagramRaw ? String(diagramRaw).trim() : undefined,
+    bundle: item.bundle ? String(item.bundle).trim() : undefined,
+    from_fin: fromFin || defaultSource || '',
+    from_connector: item.from_connector ? String(item.from_connector).trim() : undefined,
+    from_pin: fPin || undefined,
+    from_contact_pn: fromContactRaw ? String(fromContactRaw).trim() : undefined,
+    to_fin: toFin || defaultTarget || '',
+    to_connector: item.to_connector ? String(item.to_connector).trim() : undefined,
+    to_pin: tPin || undefined,
+    to_contact_pn: toContactRaw ? String(toContactRaw).trim() : undefined,
+    via: viaArr.length > 0 ? viaArr : undefined,
   };
 }
 
@@ -189,21 +266,23 @@ function normalizeLink(raw: AnyObj, idx: number, defaultAta = '31'): AvionicsLin
     [];
 
   let sample_connections: string[] = [];
+  const structured_wires: StructuredAwlWire[] = [];
+
   if (Array.isArray(rawSamples) && rawSamples.length > 0) {
     sample_connections = rawSamples.map((item) => {
       if (typeof item === 'string') return item;
       if (isPlainObject(item)) {
-        const wNum = item.wire_number ?? item.wire ?? item.id ?? 'WIRE';
-        const wType = item.wire_type ?? item.type ?? wire_types[0] ?? 'TK';
-        const fPin = item.from_pin ?? item.source_pin ?? item.pin_a ?? 'A';
-        const tPin = item.to_pin ?? item.target_pin ?? item.pin_b ?? 'B';
-        const via = item.via ? ` [via ${item.via}]` : '';
-        return `${wNum} (${wType}): ${fPin}${via} -> ${tPin}`;
+        const sw = normalizeStructuredWire(item, source, target, wire_types[0] || 'CF');
+        if (sw) {
+          structured_wires.push(sw);
+          const via = sw.via && sw.via.length > 0 ? ` [via ${sw.via.join('->')}]` : '';
+          const typeWithColor = sw.color ? `${sw.wire_type}/${sw.color}` : sw.wire_type;
+          return `${sw.wire_number} (${typeWithColor}): ${sw.from_pin || '—'}${via} -> ${sw.to_pin || '—'}`;
+        }
       }
       return String(item);
     });
   } else if (signalsList.length > 0) {
-    // If signals already look like formatted wire/pinout entries (e.g. "22310001 (CF): A-B/3D -> A/22"), keep them as-is
     sample_connections = signalsList.map((sig, sIdx) =>
       sig.includes('->') || sig.includes(':')
         ? sig
@@ -222,6 +301,13 @@ function normalizeLink(raw: AnyObj, idx: number, defaultAta = '31'): AvionicsLin
     ? [String(rawAtas).split('-')[0]]
     : [defaultAta];
 
+  const notesStr = raw.notes ? String(raw.notes) : undefined;
+  let bundlesStr = raw.bundles ? String(raw.bundles).trim() : undefined;
+  if (!bundlesStr && notesStr) {
+    const bMatch = notesStr.match(/Bundles?:\s*([^|]+)/i);
+    if (bMatch) bundlesStr = bMatch[1].trim();
+  }
+
   return {
     id: String(raw.id ?? `LNK_${String(idx + 1).padStart(5, '0')}`),
     source,
@@ -232,11 +318,18 @@ function normalizeLink(raw: AnyObj, idx: number, defaultAta = '31'): AvionicsLin
     wire_count,
     ata_chapters,
     sample_connections,
+    sub_ata: raw.sub ? String(raw.sub).trim() : raw.sub_ata ? String(raw.sub_ata).trim() : undefined,
+    bundles: bundlesStr,
+    connector_pn: raw.connector_pn ? String(raw.connector_pn).trim() : undefined,
+    contact_pn: raw.contact_pn ? String(raw.contact_pn).trim() : undefined,
+    wire_pn: raw.wire_pn ? String(raw.wire_pn).trim() : undefined,
+    gauge: raw.gauge ? String(raw.gauge).trim() : undefined,
     protocol: raw.protocol ? String(raw.protocol) : undefined,
     rate: raw.rate ? String(raw.rate) : undefined,
     label: raw.label ? String(raw.label) : undefined,
     signals: signalsList.length > 0 ? signalsList : undefined,
-    notes: raw.notes ? String(raw.notes) : undefined,
+    structured_wires: structured_wires.length > 0 ? structured_wires : undefined,
+    notes: notesStr,
     isBackup: Boolean(raw.isBackup),
     backupTrigger: raw.backupTrigger ? String(raw.backupTrigger) : undefined,
   };
@@ -253,6 +346,7 @@ export function parseFlexibleAvionicsJson(parsed: unknown): {
   let rawNodesList: { obj: AnyObj; key?: string }[] = [];
   let rawLinksList: AnyObj[] = [];
   let fsn = 321;
+  let aircraftModel: string | undefined;
   let defaultAta = '31';
   let formatNote = 'Standard nodes/links schema';
   let extractedChapters: ChapterSummary[] | undefined;
@@ -278,6 +372,9 @@ export function parseFlexibleAvionicsJson(parsed: unknown): {
 
   if (isPlainObject(parsed) && isPlainObject(parsed.meta)) {
     fsn = Number(parsed.meta.fsn) || 321;
+    if (parsed.meta.aircraft) {
+      aircraftModel = String(parsed.meta.aircraft).trim();
+    }
     if (parsed.meta.ata) {
       defaultAta = String(parsed.meta.ata).split('-')[0];
     }
@@ -518,24 +615,46 @@ export function parseFlexibleAvionicsJson(parsed: unknown): {
     }
   }
 
+  // Optional top-level AWL `wires` array exported directly from AirN@v .db3
+  const topLevelWires: StructuredAwlWire[] = [];
+  if (isPlainObject(parsed) && Array.isArray(parsed.wires)) {
+    for (const rawW of parsed.wires) {
+      if (!isPlainObject(rawW)) continue;
+      const sw = normalizeStructuredWire(rawW);
+      if (!sw) continue;
+      topLevelWires.push(sw);
+      // Auto-register endpoints if missing from nodes
+      for (const endFin of [sw.from_fin, sw.to_fin]) {
+        if (endFin && !nodeMap.has(endFin)) {
+          nodeMap.set(
+            endFin,
+            normalizeNode({ id: endFin, fin: endFin, name: endFin, ata: '00' }, endFin, '00')
+          );
+        }
+      }
+    }
+  }
+
   const finalNodes = Array.from(nodeMap.values());
 
-  if (finalNodes.length === 0 && normalizedLinks.length === 0) {
+  if (finalNodes.length === 0 && normalizedLinks.length === 0 && topLevelWires.length === 0) {
     const topKeys = isPlainObject(parsed)
       ? Object.keys(parsed).slice(0, 8).join(', ')
       : 'Array';
     throw new Error(
-      `Unrecognized JSON schema (Found top-level keys: [${topKeys}]). Expected "nodes" & "links" (or "edges").`
+      `Unrecognized JSON schema (Found top-level keys: [${topKeys}]). Expected "nodes" & "links" (or "edges" / "wires").`
     );
   }
 
   return {
     dataset: {
       aircraft_fsn: fsn,
+      aircraft_model: aircraftModel,
       total_nodes: finalNodes.length,
       total_links: normalizedLinks.length,
       nodes: finalNodes,
       links: normalizedLinks,
+      wires: topLevelWires.length > 0 ? topLevelWires : undefined,
       chapters: extractedChapters,
     },
     detectedFormatNote: formatNote,
@@ -622,6 +741,13 @@ export function mergeAvionicsDatasets(datasets: AvionicsDataset[]): AvionicsData
     }
   }
 
+  const mergedWires: StructuredAwlWire[] = [];
+  for (const ds of datasets) {
+    if (ds.wires && ds.wires.length > 0) {
+      mergedWires.push(...ds.wires);
+    }
+  }
+
   const finalNodes = Array.from(nodeMap.values());
   return {
     aircraft_fsn: fsn,
@@ -629,6 +755,7 @@ export function mergeAvionicsDatasets(datasets: AvionicsDataset[]): AvionicsData
     total_links: mergedLinks.length,
     nodes: finalNodes,
     links: mergedLinks,
+    wires: mergedWires.length > 0 ? mergedWires : undefined,
     chapters: chapterMap.size > 0 ? Array.from(chapterMap.values()) : undefined,
   };
 }

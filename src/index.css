@@ -7,11 +7,13 @@
   }
 
   body {
-    background-color: #090d16;
-    color: #e2e8f0;
+    background-color: #F8FAFC;
+    color: #0F172A;
     font-family: var(--font-sans);
-    overflow: hidden;
-    user-select: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-tap-highlight-color: transparent;
+    user-select: auto;
   }
 
   code, pre, .font-mono {
@@ -20,47 +22,32 @@
   }
 }
 
-/* Custom subtle engineering grid background */
+/* Subtle engineering grid background (Light mode) */
 .bg-avionics-grid {
-  background-color: #090d16;
-  background-image: 
-    linear-gradient(to right, rgba(30, 41, 59, 0.35) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(30, 41, 59, 0.35) 1px, transparent 1px),
-    linear-gradient(to right, rgba(30, 41, 59, 0.14) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(30, 41, 59, 0.14) 1px, transparent 1px);
+  background-color: #F8FAFC;
+  background-image:
+    linear-gradient(to right, rgba(203, 213, 225, 0.45) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(203, 213, 225, 0.45) 1px, transparent 1px),
+    linear-gradient(to right, rgba(226, 232, 240, 0.45) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(226, 232, 240, 0.45) 1px, transparent 1px);
   background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
 }
 
-/* Animated signal flow on SVG Bezier wires */
-@keyframes signalFlowForward {
-  from {
-    stroke-dashoffset: 24;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-.animate-signal-flow {
-  stroke-dasharray: 8 4;
-  animation: signalFlowForward 0.65s linear infinite;
-}
-
-/* Custom thin dark scrollbars for workstation panels */
+/* Custom thin light scrollbars for workstation panels */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #090d16;
+  background: #F1F5F9;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1e293b;
+  background: #CBD5E1;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: #94A3B8;
 }

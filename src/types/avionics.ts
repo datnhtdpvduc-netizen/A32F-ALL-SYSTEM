@@ -8,10 +8,15 @@ export interface AvionicsNode {
   name: string;
   ata: string;
   sub_ata: string;
+  ata_chapters?: string[];
   zone: string;
   panel: string;
   type: NodeType;
-  // Extended A320F engineering metadata (power supply, emergency electrical config, system description, schematic coordinates)
+  // Extended A320F eDOC / AIPC / AWL metadata
+  pnr?: string;
+  manuals?: string;
+  connector_pn?: string;
+  contact_pn?: string;
   category?: string;
   col?: number;
   x?: number;
@@ -21,6 +26,29 @@ export interface AvionicsNode {
   power?: string;
   emerConfig?: string;
   description?: string;
+}
+
+export interface StructuredAwlWire {
+  wire_number: string;
+  color?: string;
+  wire_type?: string;
+  gauge?: string;
+  wire_pn?: string;
+  length?: string;
+  route?: string;
+  diagram_ref?: string;
+  bundle?: string;
+  from_fin: string;
+  from_connector?: string;
+  from_pin?: string;
+  from_contact_pn?: string;
+  to_fin: string;
+  to_connector?: string;
+  to_pin?: string;
+  to_contact_pn?: string;
+  via?: string[];
+  ata_chapters?: string[];
+  sub_ata?: string;
 }
 
 export interface AvionicsLink {
@@ -33,14 +61,91 @@ export interface AvionicsLink {
   wire_count: number;
   ata_chapters: string[];
   sample_connections: string[];
-  // Extended A320F engineering edge metadata
+  // Extended A320F eDOC / AWL / AWM metadata
+  sub_ata?: string;
+  bundles?: string;
+  connector_pn?: string;
+  contact_pn?: string;
+  wire_pn?: string;
+  gauge?: string;
   protocol?: string;
   rate?: string;
   label?: string;
   signals?: string[];
+  structured_wires?: StructuredAwlWire[];
   notes?: string;
   isBackup?: boolean;
   backupTrigger?: string;
+}
+
+export interface ParsedWireEntry {
+  uid: string;
+  linkId: string;
+  wireNumber: string;
+  wireType: string;
+  wireColorSuffix?: string;
+  wireColorLabel?: string;
+  isShield?: boolean;
+  /** Only populated when genuinely present in eDOC JSON */
+  wirePn?: string;
+  gaugeAwg?: string;
+  wireLength?: string;
+  wireRoute?: string;
+  diagramRef?: string;
+  direction: 'OUT' | 'IN' | 'BI';
+  localFin: string;
+  localPlug: string;
+  localPin: string;
+  localConnectorFin?: string;
+  remoteFin: string;
+  remoteName: string;
+  remotePin: string;
+  remoteConnectorFin?: string;
+  remoteZone?: string;
+  remotePanel?: string;
+  remotePower?: string;
+  // Exact AWL From -> To terminations for mobile horizontal table
+  fromFin: string;
+  fromConnector: string;
+  fromPlug: string;
+  fromPin: string;
+  fromContactPn?: string;
+  toFin: string;
+  toConnector: string;
+  toPlug: string;
+  toPin: string;
+  toContactPn?: string;
+  viaPath: string[];
+  ataChapters: string[];
+  subAta?: string;
+  protocol?: string;
+  signalRate?: string;
+  bundle?: string;
+  edgeNotes?: string;
+  edgeWireCount?: number;
+  connectorPn?: string;
+  /** Only populated when genuinely present in eDOC JSON — never guessed */
+  contactPn?: string;
+  remoteContactPn?: string;
+  contactSource: 'EDOC' | 'MISSING';
+  rawLine: string;
+}
+
+export interface DePinChecklistItem {
+  uid: string;
+  fin: string;
+  wireNumber: string;
+  wireType: string;
+  localPlug: string;
+  localPin: string;
+  remoteFin: string;
+  remotePin: string;
+  contactPn: string;
+  standardPn: string;
+  extractTool: string;
+  crimpTool: string;
+  extracted: boolean;
+  reinserted: boolean;
 }
 
 export interface ChapterSummary {
@@ -52,10 +157,12 @@ export interface ChapterSummary {
 
 export interface AvionicsDataset {
   aircraft_fsn: number;
+  aircraft_model?: string;
   total_nodes: number;
   total_links: number;
   nodes: AvionicsNode[];
   links: AvionicsLink[];
+  wires?: StructuredAwlWire[];
   chapters?: ChapterSummary[];
 }
 

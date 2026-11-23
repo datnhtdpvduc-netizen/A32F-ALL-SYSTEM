@@ -756,3 +756,69 @@ export async function loadAvionicsFromLocalRepoFolder(options?: {
   };
 }
 
+export async function fetchLocalRepoManifest(): Promise<LocalRepoManifestFile[]> {
+  const baseUrl = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+  const manifestUrl = `${baseUrl}/avionics-data/manifest.json`;
+  try {
+    const res = await fetch(manifestUrl, { cache: 'no-store' });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { files?: LocalRepoManifestFile[] };
+    return Array.isArray(data.files) ? data.files : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function loadSingleLocalRepoFile(
+  file: LocalRepoManifestFile,
+  options?: {
+    forceRefresh?: boolean;
+    onProgress?: (progress: GitHubLoadProgress) => void;
+  }
+): Promise<LocalRepoLoadResult> {
+  const baseUrl = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+  const signatureSha = `${file.name}@${file.size}@${file.mtimeMs}`;
+  const cacheKey = `local-repo:single:${file.name}`;
+
+  if (!options?.forceRefresh) {
+    const cached = await getCachedDataset(cacheKey);
+    if (cached && cached.signatureSha === signatureSha && cached.dataset.nodes.length > 0) {
+      return {
+        dataset: cached.dataset,
+        files: [file],
+        fromCache: true,
+        summaryNote: `eDOC Cached · ${file.name}`,
+      };
+    }
+  }
+
+  const pseudoGhFile: GitHubJsonFile = {
+    name: file.name,
+    path: `public/avionics-data/${file.name}`,
+    size: file.size,
+    sha: `${file.size}-${file.mtimeMs}`,
+    downloadUrl: `${baseUrl}/avionics-data/${encodeURIComponent(file.name)}`,
+    isGzip: file.isGzip,
+  };
+
+  const dataset = await downloadAndParseSingleFile(pseudoGhFile, 0, 1, options?.onProgress);
+
+  await putCachedDataset({
+    cacheKey,
+    signatureSha,
+    savedAt: Date.now(),
+    sourceLabel: `public/avionics-data/${file.name}`,
+    fileNames: [file.name],
+    totalBytes: file.size,
+    dataset,
+  });
+
+  return {
+    dataset,
+    files: [file],
+    fromCache: false,
+    summaryNote: `eDOC · ${file.name}`,
+  };
+}
+
+
