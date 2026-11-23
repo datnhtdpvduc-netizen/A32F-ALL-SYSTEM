@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowRight,
   Check,
+  ChevronDown,
   Copy,
   Plane,
   Plus,
@@ -12,7 +13,19 @@ import {
   X,
 } from 'lucide-react';
 import { AvionicsNode, ParsedWireEntry } from '../types/avionics';
-import { AircraftFleetEntry } from '../config/aircraftFleet';
+import {
+  AircraftEdocMatch,
+  AircraftFleetEntry,
+  EdocFsnPackage,
+  formatFsnDisplay,
+  resolveEdocPackageForAircraft,
+} from '../config/aircraftFleet';
+import {
+  EdocAwlIndex,
+  EdocAwmRef,
+  normalizeAirbusFin,
+  queryAwlWiresForFin,
+} from '../utils/edocSplitLoader';
 import {
   WorkbenchIndexes,
   buildWireCatalogForFin,
@@ -22,15 +35,27 @@ import {
 
 interface MobileWireLookupProps {
   fleet: AircraftFleetEntry[];
+  edocPackages: EdocFsnPackage[];
   selectedAircraft: AircraftFleetEntry;
-  loadedDatasetFsn: number;
-  hasDataForSelectedAircraft: boolean;
+  aircraftMatch: AircraftEdocMatch;
+  /** Active split AWL index (primary, from *_AWL.json.gz) */
+  awlIndex: EdocAwlIndex | null;
+  /** Lightweight AWM diagram index keyed by sub-ATA (e.g. "33-48") */
+  awmRefsBySubAta?: Map<string, EdocAwmRef[]>;
+  /** Legacy fallback index (when loading old combined GitHub JSON) */
+  legacyIndexes: WorkbenchIndexes | null;
+  legacyNodes: AvionicsNode[];
+  espmDocCount: number;
   onSelectAircraft: (aircraftId: string) => void;
-  onAddCustomAircraft: (entry: Omit<AircraftFleetEntry, 'id' | 'isCustom'>) => void;
+  onAddCustomAircraft: (entry: {
+    tailReg: string;
+    model: string;
+    fsn: number;
+    msn: string;
+    engine: string;
+  }) => void;
   onDeleteCustomAircraft: (aircraftId: string) => void;
   onOpenDataSource: () => void;
-  indexes: WorkbenchIndexes;
-  allNodes: AvionicsNode[];
   selectedFin: string;
   onSelectFin: (fin: string) => void;
   onOpenEspmForWire: (contactPn: string, wire: ParsedWireEntry) => void;
@@ -51,37 +76,42 @@ const COLOR_SWATCH: Record<string, { hex: string; short: string }> = {
   S: { hex: '#64748b', short: 'Slate' },
 };
 
-const QUICK_DEFAULT_FINS = ['17LV', '15LV', '1CA1', '1WT1', '1FP1', '83VC'];
-
 export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
   fleet,
+  edocPackages,
   selectedAircraft,
-  loadedDatasetFsn,
-  hasDataForSelectedAircraft,
+  aircraftMatch,
+  awlIndex,
+  awmRefsBySubAta,
+  legacyIndexes,
+  legacyNodes,
+  espmDocCount,
   onSelectAircraft,
   onAddCustomAircraft,
   onDeleteCustomAircraft,
   onOpenDataSource,
-  indexes,
-  allNodes,
   selectedFin,
   onSelectFin,
   onOpenEspmForWire,
 }) => {
   const [finInput, setFinInput] = useState<string>(selectedFin);
   const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
-  const [recentFins, setRecentFins] = useState<string[]>([]);
   const [selectedPlug, setSelectedPlug] = useState<string>('ALL');
   const [tableFilter, setTableFilter] = useState<string>('');
   const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
   const [detailWire, setDetailWire] = useState<ParsedWireEntry | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Fleet manager bottom sheet
-  const [isFleetSheetOpen, setIsFleetSheetOpen] = useState<boolean>(false);
+  // Searchable Aircraft Picker Bottom Sheet
+  const [isAircraftPickerOpen, setIsAircraftPickerOpen] = useState<boolean>(false);
+  const [aircraftSearch, setAircraftSearch] = useState<string>('');
+  const [aircraftTab, setAircraftTab] = useState<'READY' | 'ALL'>('READY');
+  const [showAddTailForm, setShowAddTailForm] = useState<boolean>(false);
   const [newTailReg, setNewTailReg] = useState<string>('');
-  const [newModel, setNewModel] = useState<string>('A320-214');
-  const [newFsn, setNewFsn] = useState<string>(String(loadedDatasetFsn || 321));
+  const [newModel, setNewModel] = useState<string>('321-211');
+  const [newFsn, setNewFsn] = useState<string>('321');
+  const [newMsn, setNewMsn] = useState<string>('');
+  const [newEngine, setNewEngine] = useState<string>('CFM56-5B3/3');
   const [fleetFormError, setFleetFormError] = useState<string | null>(null);
 
   const searchContainerRef = useRef<HTMLDivElement>(null);
@@ -95,7 +125,6 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     setDetailWire(null);
   }, [selectedFin]);
 
-  // Close autocomplete when tapping outside
   useEffect(() => {
     const handleOutside = (e: MouseEvent | TouchEvent) => {
       if (
@@ -113,75 +142,129 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     };
   }, []);
 
-  // Unified searchable directory (all equipment/connector nodes + via-only disconnects)
+  // Precompute match status for all 121 aircraft in VJC fleet
+  const fleetWithMatch = useMemo(() => {
+    return fleet.map((ac) => ({
+      aircraft: ac,
+      match: resolveEdocPackageForAircraft(ac, edocPackages),
+    }));
+  }, [fleet, edocPackages]);
+
+  const readyAircraftCount = useMemo(
+    () => fleetWithMatch.filter((item) => item.match.matchType !== 'NONE').length,
+    [fleetWithMatch]
+  );
+
+  const filteredAircraftList = useMemo(() => {
+    const q = aircraftSearch.trim().toUpperCase();
+    const qNoDash = q.replace(/-/g, '');
+    const list = fleetWithMatch.filter(({ aircraft, match }) => {
+      if (!q && aircraftTab === 'READY' && readyAircraftCount > 0) {
+        return match.matchType !== 'NONE';
+      }
+      if (!q) return true;
+      const hay = [
+        aircraft.tailReg,
+        aircraft.tailReg.replace(/-/g, ''),
+        `FSN${aircraft.fsn}`,
+        `FSN ${aircraft.fsn}`,
+        formatFsnDisplay(aircraft.fsn),
+        String(aircraft.fsn),
+        aircraft.msn,
+        aircraft.model,
+        aircraft.engine,
+        aircraft.fsnBatch.label,
+      ]
+        .join(' ')
+        .toUpperCase();
+      return hay.includes(q) || hay.includes(qNoDash);
+    });
+
+    // Sort: Exact match first -> Batch match -> None -> FSN ascending
+    return list.sort((a, b) => {
+      const rank = (m: AircraftEdocMatch['matchType']) =>
+        m === 'EXACT' ? 0 : m === 'RANGE' ? 1 : m === 'BATCH' ? 2 : 3;
+      const rDiff = rank(a.match.matchType) - rank(b.match.matchType);
+      if (rDiff !== 0) return rDiff;
+      return a.aircraft.fsn - b.aircraft.fsn;
+    });
+  }, [fleetWithMatch, aircraftSearch, aircraftTab, readyAircraftCount]);
+
+  // Unified searchable FIN directory (prefer fast split AWL index; fall back to legacy GitHub JSON)
   const searchableFins = useMemo(() => {
-    const list: { fin: string; name: string; wireCount: number; ata: string }[] = [];
-    for (const node of allNodes) {
-      const parentRef = indexes.parentBySubConnector.get(node.fin);
-      const direct = indexes.totalWiresByNode.get(node.id) || 0;
+    if (awlIndex) {
+      return awlIndex.searchableFins;
+    }
+    if (!legacyIndexes) return [];
+    const list: { fin: string; name: string; zone: string; ata: string; wireCount: number }[] = [];
+    for (const node of legacyNodes) {
+      const parentRef = legacyIndexes.parentBySubConnector.get(node.fin);
+      const direct = legacyIndexes.totalWiresByNode.get(node.id) || 0;
       const count =
         direct === 0 && parentRef
-          ? indexes.totalWiresByNode.get(parentRef.parentFin) || 0
+          ? legacyIndexes.totalWiresByNode.get(parentRef.parentFin) || 0
           : direct;
       list.push({
         fin: node.fin,
         name: node.name,
-        wireCount: count,
+        zone: node.zone || '',
         ata: node.ata || '',
+        wireCount: count,
       });
     }
-    for (const [viaFin, viaInfo] of indexes.viaConnectorMap.entries()) {
-      if (indexes.nodeMap.has(viaFin)) continue;
+    for (const [viaFin, viaInfo] of legacyIndexes.viaConnectorMap.entries()) {
+      if (legacyIndexes.nodeMap.has(viaFin)) continue;
       list.push({
         fin: viaFin,
         name: `Disconnect Connector (${viaFin})`,
-        wireCount: viaInfo.wireCount,
+        zone: '',
         ata: Array.from(viaInfo.atas)[0] || '',
+        wireCount: viaInfo.wireCount,
       });
     }
     return list;
-  }, [allNodes, indexes]);
+  }, [awlIndex, legacyIndexes, legacyNodes]);
 
-  // Live autocomplete matches for the FIN input
+  // Fast autocomplete matches for the FIN input (normalizing hyphens like 17-LV -> 17LV)
   const suggestions = useMemo(() => {
-    const q = finInput.trim().toUpperCase();
+    const q = normalizeAirbusFin(finInput);
+    const qText = finInput.trim().toUpperCase();
     if (!q) {
       return searchableFins
-        .slice()
+        .filter((f) => f.wireCount > 0)
         .sort((a, b) => b.wireCount - a.wireCount)
         .slice(0, 10);
     }
     const scored: { item: (typeof searchableFins)[number]; score: number }[] = [];
-    for (const item of searchableFins) {
-      const finUp = item.fin.toUpperCase();
-      const nameUp = item.name.toUpperCase();
+    for (let i = 0; i < searchableFins.length; i++) {
+      const item = searchableFins[i];
+      const finUp = item.fin;
       let score = 0;
-      if (finUp === q) score = 3000;
-      else if (finUp.startsWith(q)) score = 1800;
-      else if (finUp.includes(q)) score = 900;
-      else if (nameUp.includes(q)) score = 300;
+      if (finUp === q) score = 4000;
+      else if (finUp.startsWith(q)) score = 2000;
+      else if (finUp.includes(q)) score = 1000;
+      else if (qText.length >= 2 && item.name.toUpperCase().includes(qText)) score = 300;
       if (score > 0) {
-        scored.push({ item, score: score + Math.min(200, item.wireCount / 5) });
+        scored.push({ item, score: score + Math.min(250, item.wireCount / 4) });
       }
     }
     scored.sort((a, b) => b.score - a.score || a.item.fin.localeCompare(b.item.fin));
-    return scored.slice(0, 12).map((s) => s.item);
+    return scored.slice(0, 14).map((s) => s.item);
   }, [finInput, searchableFins]);
 
   const commitFin = (rawFin: string) => {
-    const clean = rawFin.trim().toUpperCase();
+    const clean = normalizeAirbusFin(rawFin);
     if (!clean) return;
     setIsDropdownOpen(false);
     inputRef.current?.blur();
     onSelectFin(clean);
-    setRecentFins((prev) => [clean, ...prev.filter((f) => f !== clean)].slice(0, 6));
   };
 
   const handleSubmitFin = (e: React.FormEvent) => {
     e.preventDefault();
-    const q = finInput.trim().toUpperCase();
+    const q = normalizeAirbusFin(finInput);
     if (!q) return;
-    const exact = searchableFins.find((s) => s.fin.toUpperCase() === q);
+    const exact = searchableFins.find((s) => s.fin === q);
     if (exact) {
       commitFin(exact.fin);
     } else if (suggestions.length > 0) {
@@ -191,32 +274,84 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     }
   };
 
-  const quickChips = useMemo(() => {
-    const merged = [...recentFins];
-    for (const f of QUICK_DEFAULT_FINS) {
-      if (
-        !merged.includes(f) &&
-        (indexes.nodeMap.has(f) || indexes.viaConnectorMap.has(f))
-      ) {
-        merged.push(f);
-      }
-    }
-    return merged.slice(0, 6);
-  }, [recentFins, indexes]);
+  // Query active FIN wires (only when the selected aircraft has matching eDOC data!)
+  const hasMatchedData = aircraftMatch.matchType !== 'NONE' || Boolean(legacyIndexes && !awlIndex);
 
-  const activeNode = indexes.nodeMap.get(selectedFin);
-  const catalog = useMemo(
-    () => buildWireCatalogForFin(selectedFin, indexes),
-    [selectedFin, indexes]
-  );
-  const parentNode = catalog.resolvedFromParent
-    ? indexes.nodeMap.get(catalog.resolvedFromParent.parentFin)
-    : undefined;
-  const effectiveNode = activeNode || parentNode;
+  const finCatalog = useMemo(() => {
+    if (!hasMatchedData) {
+      return {
+        entries: [] as ParsedWireEntry[],
+        plugs: [] as string[],
+        name: '',
+        zone: '',
+        ata: '',
+        pnr: '',
+        sparePinCount: 0,
+        resolvedFromParent: undefined as { parentFin: string; plug: string } | undefined,
+      };
+    }
+
+    if (awlIndex) {
+      const res = queryAwlWiresForFin(selectedFin, awlIndex);
+      const eq = res.equipment || res.parentEquipment;
+      const firstSubAta = res.entries[0]?.subAta || '';
+      const eqAta = eq?.ata && eq.ata !== '00-00-00' ? eq.ata : firstSubAta;
+      return {
+        entries: res.entries,
+        plugs: res.plugs,
+        name:
+          res.equipment?.name ||
+          (res.resolvedFromParent && res.parentEquipment
+            ? `${res.parentEquipment.name} (Connector ${res.fin})`
+            : res.entries.length > 0
+              ? `AWL Endpoint (${res.fin})`
+              : 'Không tìm thấy trong danh mục AWL'),
+        zone: eq?.zone || '',
+        ata: eqAta,
+        pnr: '',
+        sparePinCount: res.sparePinCount,
+        resolvedFromParent: res.resolvedFromParent,
+      };
+    }
+
+    if (legacyIndexes) {
+      const cat = buildWireCatalogForFin(selectedFin, legacyIndexes);
+      const activeNode = legacyIndexes.nodeMap.get(selectedFin);
+      const parentNode = cat.resolvedFromParent
+        ? legacyIndexes.nodeMap.get(cat.resolvedFromParent.parentFin)
+        : undefined;
+      const eff = activeNode || parentNode;
+      return {
+        entries: cat.entries,
+        plugs: cat.plugs,
+        name:
+          activeNode?.name ||
+          (cat.isViaDisconnectOnly
+            ? `Disconnect Connector ${selectedFin}`
+            : 'Không tìm thấy trong danh mục FIN'),
+        zone: eff?.zone || '',
+        ata: eff?.sub_ata || eff?.ata || '',
+        pnr: isMeaningfulPnr(eff?.pnr) ? eff!.pnr! : '',
+        sparePinCount: 0,
+        resolvedFromParent: cat.resolvedFromParent,
+      };
+    }
+
+    return {
+      entries: [] as ParsedWireEntry[],
+      plugs: [] as string[],
+      name: '',
+      zone: '',
+      ata: '',
+      pnr: '',
+      sparePinCount: 0,
+      resolvedFromParent: undefined as { parentFin: string; plug: string } | undefined,
+    };
+  }, [hasMatchedData, awlIndex, legacyIndexes, selectedFin]);
 
   const filteredWires = useMemo(() => {
     const q = tableFilter.trim().toLowerCase().replace(/-/g, '');
-    return catalog.entries.filter((w) => {
+    return finCatalog.entries.filter((w) => {
       if (selectedPlug !== 'ALL' && w.localPlug !== selectedPlug) return false;
       if (!q) return true;
       const hay = [
@@ -231,18 +366,24 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
         w.toFin,
         w.toConnector,
         w.toPin,
-        w.viaPath.join(' '),
+        w.bundle || '',
       ]
         .join(' ')
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [catalog.entries, selectedPlug, tableFilter]);
+  }, [finCatalog.entries, selectedPlug, tableFilter]);
 
   const visibleWires = filteredWires.slice(0, visibleLimit);
 
-  const canJumpTo = (fin: string) =>
-    Boolean(fin && (indexes.nodeMap.has(fin) || indexes.viaConnectorMap.has(fin)));
+  const canJumpTo = (fin: string) => {
+    const clean = normalizeAirbusFin(fin);
+    if (!clean || clean === 'SHLD' || clean === '—') return false;
+    if (awlIndex) {
+      return awlIndex.equipmentsByFin.has(clean) || awlIndex.wiresByFin.has(clean);
+    }
+    return Boolean(legacyIndexes?.nodeMap.has(clean) || legacyIndexes?.viaConnectorMap.has(clean));
+  };
 
   const handleCopyText = (key: string, text: string) => {
     navigator.clipboard?.writeText(text);
@@ -255,7 +396,7 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     const tail = newTailReg.trim().toUpperCase();
     const fsnNum = Number(newFsn.trim());
     if (!tail) {
-      setFleetFormError('Vui lòng nhập số hiệu tàu bay (VD: VN-A588).');
+      setFleetFormError('Vui lòng nhập số hiệu tàu bay (VD: VN-A643).');
       return;
     }
     if (!Number.isFinite(fsnNum) || fsnNum <= 0) {
@@ -265,740 +406,932 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     setFleetFormError(null);
     onAddCustomAircraft({
       tailReg: tail,
-      model: newModel.trim() || 'A320',
+      model: newModel.trim() || '321-211',
       fsn: Math.floor(fsnNum),
+      msn: newMsn.trim(),
+      engine: newEngine.trim(),
     });
     setNewTailReg('');
-    setIsFleetSheetOpen(false);
+    setNewMsn('');
+    setShowAddTailForm(false);
+    setIsAircraftPickerOpen(false);
   };
 
-  const zoneText = formatAirbusZone(effectiveNode?.zone);
-  const pnrText = isMeaningfulPnr(effectiveNode?.pnr) ? effectiveNode!.pnr! : '';
+  const zoneText = formatAirbusZone(finCatalog.zone);
+  const searchedBaseFin = finCatalog.resolvedFromParent
+    ? finCatalog.resolvedFromParent.parentFin
+    : normalizeAirbusFin(selectedFin);
 
-  const searchedBaseFin = catalog.resolvedFromParent
-    ? catalog.resolvedFromParent.parentFin
-    : selectedFin;
+  const fallbackReadyAircraft = useMemo(() => {
+    const exact = fleetWithMatch.find((item) => item.match.matchType === 'EXACT');
+    if (exact) return exact.aircraft;
+    const anyReady = fleetWithMatch.find((item) => item.match.matchType !== 'NONE');
+    return anyReady?.aircraft || null;
+  }, [fleetWithMatch]);
+
+  const matchStatusLine = useMemo(() => {
+    if (aircraftMatch.matchType === 'EXACT' && aircraftMatch.pkg) {
+      return `Khớp trực tiếp FSN ${formatFsnDisplay(selectedAircraft.fsn)} · AWL${espmDocCount > 0 ? ' + ESPM' : ''}`;
+    }
+    if (aircraftMatch.matchType === 'RANGE' && aircraftMatch.pkg) {
+      return `Lô FSN ${aircraftMatch.pkg.batchRange.label} · AWL${espmDocCount > 0 ? ' + ESPM' : ''}`;
+    }
+    if (aircraftMatch.matchType === 'BATCH' && aircraftMatch.pkg) {
+      return `Cùng lô FSN ${selectedAircraft.fsnBatch.label} (nạp gói FSN ${formatFsnDisplay(aircraftMatch.pkg.primaryFsn)})`;
+    }
+    return `Chưa có file eDOC cho Lô FSN ${selectedAircraft.fsnBatch.label}`;
+  }, [aircraftMatch, selectedAircraft, espmDocCount]);
 
   return (
     <div className="w-full max-w-5xl mx-auto px-3 py-3 sm:px-5 sm:py-4 space-y-3 pb-10">
       {/* ==================== TOP CONTROL CARD: AIRCRAFT -> FSN + FIN INPUT ==================== */}
       <section className="bg-white border border-slate-300 rounded-2xl p-3.5 sm:p-4 space-y-3">
-        {/* Row 1: Aircraft Selector -> Auto FSN */}
+        {/* Row 1: Searchable Aircraft Selector -> Auto FSN & Lô FSN */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
-            <label htmlFor="aircraft-select" className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5">
               <Plane className="w-3.5 h-3.5 text-sky-700" />
-              Chọn tàu bay
-            </label>
-            <span className="font-mono text-slate-600">FSN tương ứng</span>
+              Tàu bay VJC ({fleet.length} tàu)
+            </span>
           </div>
 
           <div className="flex items-stretch gap-2">
-            <select
-              id="aircraft-select"
-              value={selectedAircraft.id}
-              onChange={(e) => onSelectAircraft(e.target.value)}
-              className="flex-1 min-w-0 min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-300 focus:border-sky-700 focus:bg-white rounded-xl text-[15px] font-semibold text-slate-950 focus:outline-none truncate"
-            >
-              {fleet.map((ac) => (
-                <option key={ac.id} value={ac.id}>
-                  {ac.tailReg} · {ac.model}
-                </option>
-              ))}
-            </select>
-
-            <div
-              className="shrink-0 min-h-[44px] px-3.5 rounded-xl bg-sky-50 border border-sky-300 flex items-center justify-center font-mono text-sm font-extrabold text-sky-900 whitespace-nowrap"
-              title="Fleet Serial Number tương ứng tàu bay đã chọn"
-            >
-              FSN {selectedAircraft.fsn}
-            </div>
-
             <button
               type="button"
               onClick={() => {
-                setNewFsn(String(loadedDatasetFsn || selectedAircraft.fsn));
-                setFleetFormError(null);
-                setIsFleetSheetOpen(true);
+                setAircraftSearch('');
+                setShowAddTailForm(false);
+                setIsAircraftPickerOpen(true);
               }}
-              aria-label="Thêm hoặc quản lý số hiệu tàu bay"
-              title="Thêm / quản lý tàu bay & FSN"
-              className="shrink-0 min-w-[44px] min-h-[44px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 active:bg-slate-100 text-slate-800 flex items-center justify-center transition-colors"
+              className="flex-1 min-w-0 min-h-[48px] px-3 py-2 bg-slate-50 hover:bg-slate-100 active:bg-sky-50 border border-slate-300 rounded-xl text-left flex items-center justify-between gap-2 transition-colors"
             >
-              <Plus className="w-5 h-5" />
+              <div className="min-w-0">
+                <div className="flex items-baseline gap-2">
+                  <span className="font-mono text-[15px] font-extrabold text-slate-950">
+                    {selectedAircraft.tailReg}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-700 truncate">
+                    {selectedAircraft.model}
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-600 truncate">
+                  {selectedAircraft.msn ? `MSN ${selectedAircraft.msn}` : ''}
+                  {selectedAircraft.msn && selectedAircraft.engine ? ' · ' : ''}
+                  {selectedAircraft.engine}
+                </div>
+              </div>
+              <ChevronDown className="w-4 h-4 text-slate-600 shrink-0" />
             </button>
+
+            <div
+              className={`shrink-0 min-h-[48px] px-3.5 rounded-xl border flex flex-col items-center justify-center font-mono whitespace-nowrap ${
+                aircraftMatch.matchType !== 'NONE'
+                  ? 'bg-sky-50 border-sky-300 text-sky-900'
+                  : 'bg-amber-50 border-amber-300 text-amber-900'
+              }`}
+              title={`FSN ${selectedAircraft.fsnBatch.label}`}
+            >
+              <span className="text-xs font-extrabold leading-tight tracking-wide">
+                FSN
+              </span>
+              <span className="text-xs font-bold leading-tight">
+                {selectedAircraft.fsnBatch.label}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] font-medium">
+            <span
+              className={
+                aircraftMatch.matchType !== 'NONE'
+                  ? 'text-slate-700'
+                  : 'text-amber-800 font-semibold'
+              }
+            >
+              {matchStatusLine}
+            </span>
+            {awlIndex && aircraftMatch.matchType !== 'NONE' && (
+              <span className="font-mono text-slate-600 shrink-0">
+                {awlIndex.connectedWireCount.toLocaleString()} dây
+              </span>
+            )}
           </div>
         </div>
 
-        {/* Warning if selected aircraft's FSN does not match loaded JSON FSN */}
-        {!hasDataForSelectedAircraft && (
-          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex items-start justify-between gap-3">
+        {/* Warning when selected aircraft's Lô FSN has no uploaded eDOC files */}
+        {!hasMatchedData && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
             <div className="flex items-start gap-2 text-xs text-amber-950">
               <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div>
                 <div className="font-bold">
-                  Chưa có file eDOC cho FSN {selectedAircraft.fsn}
+                  Chưa có gói eDOC cho {selectedAircraft.tailReg} (FSN{' '}
+                  {formatFsnDisplay(selectedAircraft.fsn)} · Lô {selectedAircraft.fsnBatch.label})
                 </div>
-                <div className="text-amber-900 mt-0.5">
-                  Hiện đang nạp dữ liệu của FSN {loadedDatasetFsn}. Nạp file JSON của FSN{' '}
-                  {selectedAircraft.fsn} để tránh tra nhầm tàu bay.
+                <div className="text-amber-900 mt-0.5 leading-relaxed">
+                  Tàu {selectedAircraft.tailReg} ({selectedAircraft.model} ·{' '}
+                  {selectedAircraft.engine}) thuộc lô FSN {selectedAircraft.fsnBatch.label}. Để
+                  tránh tra nhầm dây khác tàu, vui lòng tải thêm file{' '}
+                  <span className="font-mono font-bold">
+                    *_FSN{selectedAircraft.fsn}_AWL.json.gz
+                  </span>{' '}
+                  hoặc chọn tàu thuộc lô đã có dữ liệu.
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onOpenDataSource}
-              className="shrink-0 px-3 py-2 min-h-[40px] rounded-lg bg-amber-800 text-white text-xs font-semibold whitespace-nowrap"
-            >
-              Nạp data
-            </button>
+            <div className="flex items-center gap-2">
+              {fallbackReadyAircraft && (
+                <button
+                  type="button"
+                  onClick={() => onSelectAircraft(fallbackReadyAircraft.id)}
+                  className="flex-1 min-h-[40px] px-3 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold whitespace-nowrap"
+                >
+                  Về {fallbackReadyAircraft.tailReg} (FSN{' '}
+                  {formatFsnDisplay(fallbackReadyAircraft.fsn)})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenDataSource}
+                className="min-h-[40px] px-3 rounded-lg bg-white border border-amber-400 text-amber-950 text-xs font-bold whitespace-nowrap"
+              >
+                Nguồn data
+              </button>
+            </div>
           </div>
         )}
 
         {/* Row 2: Single FIN Search Input + Autocomplete */}
-        <div ref={searchContainerRef} className="relative space-y-2">
-          <form onSubmit={handleSubmitFin} className="relative flex items-center">
-            <Search className="w-4 h-4 text-sky-700 absolute left-3.5 pointer-events-none" />
-            <input
-              ref={inputRef}
-              type="text"
-              inputMode="text"
-              autoCapitalize="characters"
-              autoCorrect="off"
-              spellCheck={false}
-              value={finInput}
-              onFocus={() => setIsDropdownOpen(true)}
-              onChange={(e) => {
-                setFinInput(e.target.value.toUpperCase());
-                setIsDropdownOpen(true);
-              }}
-              placeholder="Gõ số FIN (VD: 17LV, 15LV, 1WT1, 83VC)..."
-              className="w-full h-12 pl-10 pr-24 bg-white border-2 border-slate-300 focus:border-sky-700 rounded-xl text-base font-mono font-bold text-slate-950 placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
-            />
-            {finInput && (
-              <button
-                type="button"
-                onClick={() => {
-                  setFinInput('');
+        {hasMatchedData && (
+          <div ref={searchContainerRef} className="relative space-y-2">
+            <form onSubmit={handleSubmitFin} className="relative flex items-center">
+              <Search className="w-4 h-4 text-sky-700 absolute left-3.5 pointer-events-none" />
+              <input
+                ref={inputRef}
+                type="text"
+                inputMode="text"
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
+                value={finInput}
+                onFocus={() => setIsDropdownOpen(true)}
+                onChange={(e) => {
+                  setFinInput(e.target.value.toUpperCase());
                   setIsDropdownOpen(true);
-                  inputRef.current?.focus();
                 }}
-                aria-label="Xóa ô FIN"
-                className="absolute right-12 w-10 h-10 flex items-center justify-center text-slate-500 hover:text-slate-900"
+                placeholder="Gõ số FIN (VD: 17LV, 15LV, 1CA1, 1941VC)..."
+                className="w-full h-12 pl-10 pr-24 bg-white border-2 border-slate-300 focus:border-sky-700 rounded-xl text-base font-mono font-bold text-slate-950 placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
+              />
+              {finInput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFinInput('');
+                    setIsDropdownOpen(true);
+                    inputRef.current?.focus();
+                  }}
+                  aria-label="Xóa ô FIN"
+                  className="absolute right-12 w-10 h-10 flex items-center justify-center text-slate-500 hover:text-slate-900"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="submit"
+                className="absolute right-1.5 h-9 px-3 rounded-lg bg-sky-700 hover:bg-sky-800 active:bg-sky-900 text-white text-xs font-bold whitespace-nowrap transition-colors"
               >
-                <X className="w-4 h-4" />
+                Tra
               </button>
-            )}
-            <button
-              type="submit"
-              className="absolute right-1.5 h-9 px-3 rounded-lg bg-sky-700 hover:bg-sky-800 active:bg-sky-900 text-white text-xs font-bold whitespace-nowrap transition-colors"
-            >
-              Tra
-            </button>
-          </form>
+            </form>
 
-          {/* Instant Autocomplete Suggestions */}
-          {isDropdownOpen && suggestions.length > 0 && (
-            <div className="absolute left-0 right-0 top-[52px] z-30 bg-white border border-slate-300 rounded-xl shadow-lg max-h-[300px] overflow-y-auto divide-y divide-slate-200">
-              {suggestions.map((s) => (
-                <button
-                  key={s.fin}
-                  type="button"
-                  onClick={() => commitFin(s.fin)}
-                  className="w-full min-h-[48px] px-3.5 py-2.5 text-left hover:bg-sky-50 active:bg-sky-100 flex items-center justify-between gap-3 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono text-sm font-extrabold text-sky-800">
-                      {s.fin}
-                    </div>
-                    <div className="text-xs font-medium text-slate-700 truncate">
-                      {s.name}
-                    </div>
-                  </div>
-                  <span className="shrink-0 font-mono text-xs font-semibold text-slate-600">
-                    {s.wireCount} dây
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Quick-Tap FIN Shortcuts */}
-          {quickChips.length > 0 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              <span className="text-xs font-medium text-slate-600 shrink-0 mr-0.5">
-                Nhanh:
-              </span>
-              {quickChips.map((fin) => {
-                const active = selectedFin === fin;
-                return (
+            {/* Instant Autocomplete Suggestions */}
+            {isDropdownOpen && suggestions.length > 0 && (
+              <div className="absolute left-0 right-0 top-[52px] z-30 bg-white border border-slate-300 rounded-xl shadow-lg max-h-[300px] overflow-y-auto divide-y divide-slate-200">
+                {suggestions.map((s) => (
                   <button
-                    key={fin}
+                    key={s.fin}
                     type="button"
-                    onClick={() => commitFin(fin)}
-                    className={`min-h-[36px] px-3 rounded-lg border text-xs font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
-                      active
-                        ? 'bg-sky-700 border-sky-700 text-white'
-                        : 'bg-slate-50 border-slate-300 text-slate-900 active:bg-slate-200'
-                    }`}
+                    onClick={() => commitFin(s.fin)}
+                    className="w-full min-h-[48px] px-3.5 py-2.5 text-left hover:bg-sky-50 active:bg-sky-100 flex items-center justify-between gap-3 transition-colors"
                   >
-                    {fin}
+                    <div className="min-w-0">
+                      <div className="flex items-baseline gap-2">
+                        <span className="font-mono text-sm font-extrabold text-sky-800">
+                          {s.fin}
+                        </span>
+                        {s.zone && (
+                          <span className="font-mono text-[11px] text-slate-500">
+                            Zone {s.zone}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs font-medium text-slate-700 truncate">
+                        {s.name}
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-xs font-semibold text-slate-600">
+                      {s.wireCount} dây
+                    </span>
                   </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* ==================== SELECTED FIN SUMMARY & COMPACT FILTERS ==================== */}
-      <section className="space-y-2.5">
-        <div className="px-1 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-          <div className="min-w-0">
-            <div className="flex items-baseline gap-2 flex-wrap">
-              <h1 className="text-lg font-mono font-extrabold text-sky-800">
-                {selectedFin}
-              </h1>
-              <span className="text-sm font-bold text-slate-950">
-                {activeNode?.name ||
-                  (catalog.isViaDisconnectOnly
-                    ? `Disconnect Connector ${selectedFin}`
-                    : 'Không tìm thấy trong danh mục FIN')}
-              </span>
-            </div>
-            <div className="text-xs font-mono text-slate-700 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
-              {effectiveNode?.ata && <span>ATA {effectiveNode.sub_ata || effectiveNode.ata}</span>}
-              {zoneText && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{zoneText}</span>
-                </>
-              )}
-              {pnrText && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="truncate max-w-[220px]">PNR {pnrText}</span>
-                </>
-              )}
-              <span aria-hidden="true">·</span>
-              <span className="font-bold text-slate-950">
-                {filteredWires.length.toLocaleString()} dây
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Optional Plug filter + inline table filter when a FIN has multiple plugs or many wires */}
-        {(catalog.plugs.length > 1 || catalog.entries.length > 12) && (
-          <div className="space-y-2">
-            {catalog.plugs.length > 1 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                <button
-                  type="button"
-                  onClick={() => setSelectedPlug('ALL')}
-                  className={`min-h-[38px] px-3 rounded-lg border text-xs font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
-                    selectedPlug === 'ALL'
-                      ? 'bg-slate-900 border-slate-900 text-white'
-                      : 'bg-white border-slate-300 text-slate-800'
-                  }`}
-                >
-                  Tất cả ({catalog.entries.length})
-                </button>
-                {catalog.plugs.slice(0, 14).map((plug) => {
-                  const cnt = catalog.entries.filter((e) => e.localPlug === plug).length;
-                  return (
-                    <button
-                      key={plug}
-                      type="button"
-                      onClick={() => setSelectedPlug(plug)}
-                      className={`min-h-[38px] px-3 rounded-lg border text-xs font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
-                        selectedPlug === plug
-                          ? 'bg-slate-900 border-slate-900 text-white'
-                          : 'bg-white border-slate-300 text-slate-800'
-                      }`}
-                    >
-                      Plug {plug} ({cnt})
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {catalog.entries.length > 12 && (
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={tableFilter}
-                  onChange={(e) => setTableFilter(e.target.value)}
-                  placeholder="Lọc nhanh số dây, pin, màu, FIN đầu kia..."
-                  className="w-full h-11 pl-9 pr-9 bg-white border border-slate-300 focus:border-sky-700 rounded-xl text-sm font-mono text-slate-950 placeholder:font-sans placeholder:text-slate-500 focus:outline-none"
-                />
-                {tableFilter && (
-                  <button
-                    type="button"
-                    onClick={() => setTableFilter('')}
-                    aria-label="Xóa bộ lọc bảng"
-                    className="absolute right-1 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-slate-500"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
+                ))}
               </div>
             )}
           </div>
         )}
-
-        {/* ==================== HORIZONTAL RESULT TABLE ==================== */}
-        <div className="bg-white border border-slate-300 rounded-2xl overflow-hidden">
-          {filteredWires.length === 0 ? (
-            <div className="p-8 text-center space-y-1.5">
-              <p className="text-sm font-bold text-slate-950">
-                Không có dữ liệu dây cho FIN {selectedFin}
-              </p>
-              <p className="text-xs text-slate-600">
-                Kiểm tra lại mã FIN hoặc xóa bộ lọc để xem toàn bộ danh sách dây.
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left table-fixed sm:table-auto min-w-[350px]">
-                <thead className="bg-slate-100 border-b border-slate-300 text-[11px] sm:text-xs font-semibold text-slate-800">
-                  <tr>
-                    <th className="w-[24%] sm:w-[22%] px-2.5 sm:px-3.5 py-2.5">
-                      Wire #
-                    </th>
-                    <th className="w-[31%] sm:w-[32%] px-2 sm:px-3.5 py-2.5">
-                      From
-                      <span className="block text-[10px] font-normal text-slate-600">
-                        FIN · Conn · Pin
-                      </span>
-                    </th>
-                    <th className="w-[14%] sm:w-[14%] px-1.5 sm:px-3 py-2.5 text-center">
-                      Color
-                    </th>
-                    <th className="w-[31%] sm:w-[32%] px-2 sm:px-3.5 py-2.5">
-                      To
-                      <span className="block text-[10px] font-normal text-slate-600">
-                        FIN · Conn · Pin
-                      </span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 font-mono">
-                  {visibleWires.map((wire) => {
-                    const colorInfo = wire.wireColorSuffix
-                      ? COLOR_SWATCH[wire.wireColorSuffix]
-                      : undefined;
-                    const isFromSearched =
-                      wire.fromFin.toUpperCase() === searchedBaseFin.toUpperCase() ||
-                      wire.fromConnector.toUpperCase() === selectedFin.toUpperCase();
-                    const isToSearched =
-                      wire.toFin.toUpperCase() === searchedBaseFin.toUpperCase() ||
-                      wire.toConnector.toUpperCase() === selectedFin.toUpperCase();
-
-                    return (
-                      <tr
-                        key={wire.uid}
-                        onClick={() => setDetailWire(wire)}
-                        className="bg-white hover:bg-slate-50 active:bg-sky-50 cursor-pointer transition-colors"
-                      >
-                        {/* 1. Wire Number */}
-                        <td className="px-2.5 sm:px-3.5 py-3 align-top">
-                          <div className="text-xs sm:text-[13px] font-extrabold text-slate-950 break-all leading-tight">
-                            {wire.wireNumber}
-                          </div>
-                          <div className="text-[10px] sm:text-[11px] font-semibold text-slate-600 mt-0.5">
-                            {wire.wireType}
-                            {wire.gaugeAwg ? ` · ${wire.gaugeAwg.replace('AWG ', '')}` : ''}
-                          </div>
-                        </td>
-
-                        {/* 2. From: FIN, Connector, Pin */}
-                        <td className="px-2 sm:px-3.5 py-3 align-top">
-                          <div
-                            className={`text-xs sm:text-[13px] font-extrabold leading-tight truncate ${
-                              isFromSearched ? 'text-sky-800' : 'text-slate-950'
-                            }`}
-                          >
-                            {wire.fromFin}
-                          </div>
-                          <div className="text-[11px] text-slate-700 font-semibold mt-0.5 leading-snug break-words">
-                            <span>{wire.fromConnector}</span>
-                            <span className="text-slate-400 mx-1">/</span>
-                            <span className="text-amber-800 font-extrabold">
-                              {wire.fromPin}
-                            </span>
-                          </div>
-                        </td>
-
-                        {/* 3. Color */}
-                        <td className="px-1.5 sm:px-3 py-3 align-top text-center">
-                          {wire.isShield ? (
-                            <span className="text-[10px] sm:text-[11px] font-bold text-slate-700">
-                              SHLD
-                            </span>
-                          ) : wire.wireColorSuffix ? (
-                            <div className="inline-flex flex-col items-center justify-center gap-0.5">
-                              <div className="inline-flex items-center gap-1">
-                                <span
-                                  className="w-3 h-3 rounded-xs border border-slate-500 inline-block shrink-0"
-                                  style={{
-                                    backgroundColor: colorInfo?.hex || '#cbd5e1',
-                                  }}
-                                />
-                                <span className="text-xs font-extrabold text-slate-950">
-                                  {wire.wireColorSuffix}
-                                </span>
-                              </div>
-                              {colorInfo && (
-                                <span className="text-[10px] font-sans font-medium text-slate-600 leading-none">
-                                  {colorInfo.short}
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-slate-400">—</span>
-                          )}
-                        </td>
-
-                        {/* 4. To: FIN, Connector, Pin */}
-                        <td className="px-2 sm:px-3.5 py-3 align-top">
-                          <div
-                            className={`text-xs sm:text-[13px] font-extrabold leading-tight truncate ${
-                              isToSearched ? 'text-sky-800' : 'text-slate-950'
-                            }`}
-                          >
-                            {wire.toFin}
-                          </div>
-                          <div className="text-[11px] text-slate-700 font-semibold mt-0.5 leading-snug break-words">
-                            <span>{wire.toConnector}</span>
-                            <span className="text-slate-400 mx-1">/</span>
-                            <span className="text-amber-800 font-extrabold">
-                              {wire.toPin}
-                            </span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {visibleLimit < filteredWires.length && (
-            <div className="p-3 border-t border-slate-200 bg-slate-50">
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-mono font-bold text-sky-800 transition-colors"
-              >
-                Xem thêm {Math.min(PAGE_SIZE, filteredWires.length - visibleLimit)} dây (còn{' '}
-                {(filteredWires.length - visibleLimit).toLocaleString()} dây)
-              </button>
-            </div>
-          )}
-        </div>
       </section>
 
-      {/* ==================== WIRE DETAIL BOTTOM SHEET ==================== */}
-      {detailWire && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center"
-          onClick={() => setDetailWire(null)}
-        >
-          <div
-            className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl max-h-[85dvh] flex flex-col overflow-hidden shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Grab Handle */}
-            <div className="pt-2.5 pb-1 flex justify-center sm:hidden">
-              <div className="w-10 h-1.5 rounded-full bg-slate-300" />
-            </div>
-
-            {/* Header */}
-            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="font-mono text-base font-extrabold text-slate-950">
-                  Wire {detailWire.wireNumber}
-                </div>
-                <div className="text-xs font-mono text-slate-700 mt-0.5">
-                  {detailWire.wireType}
-                  {detailWire.wireColorSuffix ? `/${detailWire.wireColorSuffix}` : ''}
-                  {detailWire.wireColorLabel ? ` · ${detailWire.wireColorLabel}` : ''}
-                </div>
+      {/* ==================== SELECTED FIN SUMMARY & HORIZONTAL TABLE ==================== */}
+      {hasMatchedData && (
+        <section className="space-y-2.5">
+          <div className="px-1 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <div className="min-w-0">
+              <div className="flex items-baseline gap-2 flex-wrap">
+                <h1 className="text-lg font-mono font-extrabold text-sky-800">
+                  {normalizeAirbusFin(selectedFin)}
+                </h1>
+                <span className="text-sm font-bold text-slate-950">{finCatalog.name}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setDetailWire(null)}
-                aria-label="Đóng chi tiết dây"
-                className="w-11 h-11 rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="text-xs font-mono text-slate-700 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                {finCatalog.ata && <span>ATA {finCatalog.ata}</span>}
+                {zoneText && (
+                  <>
+                    {finCatalog.ata && <span aria-hidden="true">·</span>}
+                    <span>{zoneText}</span>
+                  </>
+                )}
+                {finCatalog.pnr && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate max-w-[220px]">PNR {finCatalog.pnr}</span>
+                  </>
+                )}
+                {(finCatalog.ata || zoneText || finCatalog.pnr) && (
+                  <span aria-hidden="true">·</span>
+                )}
+                <span className="font-bold text-slate-950">
+                  {filteredWires.length.toLocaleString()} dây
+                </span>
+                {finCatalog.sparePinCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-slate-600">
+                      {finCatalog.sparePinCount} chân trống
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
+          </div>
 
-            {/* Scrollable Body */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs">
-              {/* From & To Cards */}
-              <div className="grid grid-cols-2 gap-2.5 font-mono">
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-300 space-y-1">
-                  <div className="text-[11px] font-sans font-semibold text-slate-600">
-                    From
-                  </div>
+          {/* Optional Plug filter + inline table filter */}
+          {(finCatalog.plugs.length > 1 || finCatalog.entries.length > 12) && (
+            <div className="space-y-2">
+              {finCatalog.plugs.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                   <button
                     type="button"
-                    disabled={!canJumpTo(detailWire.fromFin)}
-                    onClick={() => {
-                      if (canJumpTo(detailWire.fromFin)) {
-                        setDetailWire(null);
-                        commitFin(detailWire.fromFin);
-                      }
-                    }}
-                    className="text-sm font-extrabold text-sky-800 hover:underline text-left"
+                    onClick={() => setSelectedPlug('ALL')}
+                    className={`min-h-[38px] px-3 rounded-lg border text-xs font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      selectedPlug === 'ALL'
+                        ? 'bg-slate-900 border-slate-900 text-white'
+                        : 'bg-white border-slate-300 text-slate-800'
+                    }`}
                   >
-                    {detailWire.fromFin}
+                    Tất cả ({finCatalog.entries.length})
                   </button>
-                  <div className="text-slate-800 font-semibold">
-                    Conn: {detailWire.fromConnector}
-                  </div>
-                  <div className="text-amber-800 font-extrabold">
-                    Pin: {detailWire.fromPin}
-                  </div>
-                  {detailWire.fromContactPn && (
-                    <div className="text-[11px] text-slate-900 font-bold pt-1 border-t border-slate-200 break-all">
-                      {detailWire.fromContactPn}
-                    </div>
-                  )}
-                </div>
-
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-300 space-y-1">
-                  <div className="text-[11px] font-sans font-semibold text-slate-600">
-                    To
-                  </div>
-                  <button
-                    type="button"
-                    disabled={!canJumpTo(detailWire.toFin)}
-                    onClick={() => {
-                      if (canJumpTo(detailWire.toFin)) {
-                        setDetailWire(null);
-                        commitFin(detailWire.toFin);
-                      }
-                    }}
-                    className="text-sm font-extrabold text-sky-800 hover:underline text-left"
-                  >
-                    {detailWire.toFin}
-                  </button>
-                  <div className="text-slate-800 font-semibold">
-                    Conn: {detailWire.toConnector}
-                  </div>
-                  <div className="text-amber-800 font-extrabold">
-                    Pin: {detailWire.toPin}
-                  </div>
-                  {detailWire.toContactPn && (
-                    <div className="text-[11px] text-slate-900 font-bold pt-1 border-t border-slate-200 break-all">
-                      {detailWire.toContactPn}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Intermediate Via Disconnects */}
-              {detailWire.viaPath.length > 0 && (
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-700">
-                    Đi qua giắc trung gian (Via)
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 font-mono">
-                    {detailWire.viaPath.map((stop, idx) => (
-                      <React.Fragment key={`${stop}-${idx}`}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (canJumpTo(stop)) {
-                              setDetailWire(null);
-                              commitFin(stop);
-                            }
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 font-bold text-sky-800"
-                        >
-                          {stop}
-                        </button>
-                        {idx < detailWire.viaPath.length - 1 && (
-                          <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
-                        )}
-                      </React.Fragment>
-                    ))}
-                  </div>
+                  {finCatalog.plugs.slice(0, 14).map((plug) => {
+                    const cnt = finCatalog.entries.filter((e) => e.localPlug === plug).length;
+                    return (
+                      <button
+                        key={plug}
+                        type="button"
+                        onClick={() => setSelectedPlug(plug)}
+                        className={`min-h-[38px] px-3 rounded-lg border text-xs font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
+                          selectedPlug === plug
+                            ? 'bg-slate-900 border-slate-900 text-white'
+                            : 'bg-white border-slate-300 text-slate-800'
+                        }`}
+                      >
+                        Plug {plug} ({cnt})
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
-              {/* Technical Specs from JSON (real data only) */}
-              <div className="border border-slate-200 rounded-xl divide-y divide-slate-200 font-mono">
-                <div className="px-3 py-2 flex justify-between gap-3">
-                  <span className="font-sans text-slate-600">ATA / Edge</span>
-                  <span className="font-bold text-slate-950 text-right">
-                    ATA {detailWire.subAta || detailWire.ataChapters.join(', ') || '—'} ·{' '}
-                    {detailWire.linkId}
-                  </span>
+              {finCatalog.entries.length > 12 && (
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={tableFilter}
+                    onChange={(e) => setTableFilter(e.target.value)}
+                    placeholder="Lọc nhanh số dây, pin, màu, FIN đầu kia, bundle..."
+                    className="w-full h-11 pl-9 pr-9 bg-white border border-slate-300 focus:border-sky-700 rounded-xl text-sm font-mono text-slate-950 placeholder:font-sans placeholder:text-slate-500 focus:outline-none"
+                  />
+                  {tableFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setTableFilter('')}
+                      aria-label="Xóa bộ lọc bảng"
+                      className="absolute right-1 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-slate-500"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
-                {detailWire.bundle && (
-                  <div className="px-3 py-2 flex justify-between gap-3">
-                    <span className="font-sans text-slate-600">Bundle</span>
-                    <span className="font-bold text-slate-950">{detailWire.bundle}</span>
-                  </div>
-                )}
-                {detailWire.wirePn && (
-                  <div className="px-3 py-2 flex justify-between gap-3">
-                    <span className="font-sans text-slate-600">Wire PN</span>
-                    <span className="font-bold text-slate-950">{detailWire.wirePn}</span>
-                  </div>
-                )}
-                {detailWire.gaugeAwg && (
-                  <div className="px-3 py-2 flex justify-between gap-3">
-                    <span className="font-sans text-slate-600">Gauge</span>
-                    <span className="font-bold text-slate-950">{detailWire.gaugeAwg}</span>
-                  </div>
-                )}
-                {detailWire.wireLength && (
-                  <div className="px-3 py-2 flex justify-between gap-3">
-                    <span className="font-sans text-slate-600">Length</span>
-                    <span className="font-bold text-slate-950">{detailWire.wireLength}</span>
-                  </div>
-                )}
-                {detailWire.wireRoute && (
-                  <div className="px-3 py-2 flex justify-between gap-3">
-                    <span className="font-sans text-slate-600">Route</span>
-                    <span className="font-bold text-slate-950">{detailWire.wireRoute}</span>
-                  </div>
-                )}
-                {detailWire.diagramRef && (
-                  <div className="px-3 py-2 flex justify-between gap-3">
-                    <span className="font-sans text-slate-600">Diagram Ref.</span>
-                    <span className="font-bold text-slate-950">{detailWire.diagramRef}</span>
-                  </div>
-                )}
-                <div className="px-3 py-2 flex justify-between gap-3">
-                  <span className="font-sans text-slate-600 shrink-0">Contact PN</span>
-                  <span className="font-bold text-slate-900 text-right">
-                    {detailWire.contactPn || 'Chưa có trong JSON'}
-                  </span>
-                </div>
-              </div>
+              )}
             </div>
+          )}
 
-            {/* Pinned Sheet Action Bar */}
-            <div className="p-4 border-t border-slate-200 bg-slate-50 flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() =>
-                  handleCopyText(
-                    'SHEET_WIRE',
-                    `${detailWire.wireNumber} | From ${detailWire.fromFin} (${detailWire.fromConnector}/${detailWire.fromPin}) | Color ${detailWire.wireColorSuffix || '—'} | To ${detailWire.toFin} (${detailWire.toConnector}/${detailWire.toPin})`
-                  )
-                }
-                className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold text-slate-900 flex items-center justify-center gap-1.5"
-              >
-                {copiedKey === 'SHEET_WIRE' ? (
-                  <>
-                    <Check className="w-4 h-4 text-emerald-700" />
-                    Đã copy
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-4 h-4" />
-                    Copy dây
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const w = detailWire;
-                  setDetailWire(null);
-                  onOpenEspmForWire(w.contactPn || '', w);
-                }}
-                className="flex-1 min-h-[44px] px-3 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold flex items-center justify-center gap-1.5"
-              >
-                <Wrench className="w-4 h-4" />
-                Tra ESPM Tool
-              </button>
-            </div>
+          {/* ==================== HORIZONTAL 4-COLUMN RESULT TABLE ==================== */}
+          <div className="bg-white border border-slate-300 rounded-2xl overflow-hidden">
+            {filteredWires.length === 0 ? (
+              <div className="p-8 text-center space-y-1.5">
+                <p className="text-sm font-bold text-slate-950">
+                  Không có dây nối nào cho FIN {normalizeAirbusFin(selectedFin)}
+                </p>
+                <p className="text-xs text-slate-600">
+                  Kiểm tra lại mã FIN hoặc xóa bộ lọc để xem toàn bộ danh sách dây AWL.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left table-fixed sm:table-auto min-w-[350px]">
+                  <thead className="bg-slate-100 border-b border-slate-300 text-[11px] sm:text-xs font-semibold text-slate-800">
+                    <tr>
+                      <th className="w-[25%] sm:w-[22%] px-2.5 sm:px-3.5 py-2.5">
+                        Wire #
+                      </th>
+                      <th className="w-[30%] sm:w-[32%] px-2 sm:px-3.5 py-2.5">
+                        From
+                        <span className="block text-[10px] font-normal text-slate-600">
+                          FIN · Conn · Pin
+                        </span>
+                      </th>
+                      <th className="w-[15%] sm:w-[14%] px-1.5 sm:px-3 py-2.5 text-center">
+                        Color
+                      </th>
+                      <th className="w-[30%] sm:w-[32%] px-2 sm:px-3.5 py-2.5">
+                        To
+                        <span className="block text-[10px] font-normal text-slate-600">
+                          FIN · Conn · Pin
+                        </span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 font-mono">
+                    {visibleWires.map((wire) => {
+                      const colorInfo = wire.wireColorSuffix
+                        ? COLOR_SWATCH[wire.wireColorSuffix]
+                        : undefined;
+                      const isFromSearched =
+                        wire.fromFin === searchedBaseFin ||
+                        wire.fromConnector === normalizeAirbusFin(selectedFin);
+                      const isToSearched =
+                        wire.toFin === searchedBaseFin ||
+                        wire.toConnector === normalizeAirbusFin(selectedFin);
+
+                      return (
+                        <tr
+                          key={wire.uid}
+                          onClick={() => setDetailWire(wire)}
+                          className="bg-white hover:bg-slate-50 active:bg-sky-50 cursor-pointer transition-colors"
+                        >
+                          {/* 1. Wire Number */}
+                          <td className="px-2.5 sm:px-3.5 py-3 align-top">
+                            <div className="text-xs sm:text-[13px] font-extrabold text-slate-950 break-all leading-tight">
+                              {wire.wireNumber}
+                            </div>
+                            <div className="text-[10px] sm:text-[11px] font-semibold text-slate-600 mt-0.5">
+                              {wire.wireType}
+                              {wire.bundle ? ` · ${wire.bundle}` : ''}
+                            </div>
+                          </td>
+
+                          {/* 2. From: FIN, Connector, Pin */}
+                          <td className="px-2 sm:px-3.5 py-3 align-top">
+                            <div
+                              className={`text-xs sm:text-[13px] font-extrabold leading-tight truncate ${
+                                isFromSearched ? 'text-sky-800' : 'text-slate-950'
+                              }`}
+                            >
+                              {wire.fromFin}
+                            </div>
+                            <div className="text-[11px] text-slate-700 font-semibold mt-0.5 leading-snug break-words">
+                              <span>{wire.fromConnector}</span>
+                              <span className="text-slate-400 mx-1">/</span>
+                              <span className="text-amber-800 font-extrabold">
+                                {wire.fromPin}
+                              </span>
+                            </div>
+                          </td>
+
+                          {/* 3. Color */}
+                          <td className="px-1.5 sm:px-3 py-3 align-top text-center">
+                            {wire.isShield ? (
+                              <span className="text-[10px] sm:text-[11px] font-bold text-slate-700">
+                                SHLD
+                              </span>
+                            ) : wire.wireColorSuffix ? (
+                              <div className="inline-flex flex-col items-center justify-center gap-0.5">
+                                <div className="inline-flex items-center gap-1">
+                                  <span
+                                    className="w-3 h-3 rounded-xs border border-slate-500 inline-block shrink-0"
+                                    style={{
+                                      backgroundColor: colorInfo?.hex || '#cbd5e1',
+                                    }}
+                                  />
+                                  <span className="text-xs font-extrabold text-slate-950">
+                                    {wire.wireColorSuffix}
+                                  </span>
+                                </div>
+                                {colorInfo && (
+                                  <span className="text-[10px] font-sans font-medium text-slate-600 leading-none">
+                                    {colorInfo.short}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-slate-400">—</span>
+                            )}
+                          </td>
+
+                          {/* 4. To: FIN, Connector, Pin */}
+                          <td className="px-2 sm:px-3.5 py-3 align-top">
+                            <div
+                              className={`text-xs sm:text-[13px] font-extrabold leading-tight truncate ${
+                                isToSearched ? 'text-sky-800' : 'text-slate-950'
+                              }`}
+                            >
+                              {wire.toFin}
+                            </div>
+                            <div className="text-[11px] text-slate-700 font-semibold mt-0.5 leading-snug break-words">
+                              <span>{wire.toConnector}</span>
+                              <span className="text-slate-400 mx-1">/</span>
+                              <span className="text-amber-800 font-extrabold">
+                                {wire.toPin}
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {visibleLimit < filteredWires.length && (
+              <div className="p-3 border-t border-slate-200 bg-slate-50">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                  className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-mono font-bold text-sky-800 transition-colors"
+                >
+                  Xem thêm {Math.min(PAGE_SIZE, filteredWires.length - visibleLimit)} dây (còn{' '}
+                  {(filteredWires.length - visibleLimit).toLocaleString()} dây)
+                </button>
+              </div>
+            )}
           </div>
-        </div>
+        </section>
       )}
 
-      {/* ==================== FLEET & FSN MANAGER BOTTOM SHEET ==================== */}
-      {isFleetSheetOpen && (
+      {/* ==================== WIRE DETAIL BOTTOM SHEET (Technical Data related to a Wire) ==================== */}
+      {detailWire && (() => {
+        const detailColor = detailWire.wireColorSuffix
+          ? COLOR_SWATCH[detailWire.wireColorSuffix]
+          : undefined;
+        const matchedAwmRefs =
+          detailWire.subAta && awmRefsBySubAta
+            ? awmRefsBySubAta.get(detailWire.subAta) || []
+            : [];
+        const hasMissingExtendedFields =
+          !detailWire.gaugeAwg &&
+          !detailWire.wirePn &&
+          !detailWire.wireLength &&
+          !detailWire.wireRoute &&
+          !detailWire.fromContactPn &&
+          !detailWire.toContactPn;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center"
+            onClick={() => setDetailWire(null)}
+          >
+            <div
+              className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl max-h-[88dvh] flex flex-col overflow-hidden shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="pt-2.5 pb-1 flex justify-center sm:hidden shrink-0">
+                <div className="w-10 h-1.5 rounded-full bg-slate-300" />
+              </div>
+
+              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-600">
+                    Technical Data related to a Wire
+                  </div>
+                  <div className="font-mono text-base font-extrabold text-slate-950 leading-tight mt-0.5">
+                    Wire {detailWire.wireNumber}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailWire(null)}
+                  aria-label="Đóng chi tiết dây"
+                  className="w-11 h-11 rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-100 shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs">
+                {/* Section 1: Wire Identification */}
+                <div className="border border-slate-300 rounded-xl overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-950">
+                    Wire Identification
+                  </div>
+                  <div className="divide-y divide-slate-200 font-mono bg-white">
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Wire Number</span>
+                      <span className="font-extrabold text-sky-800">{detailWire.wireNumber}</span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Color</span>
+                      <span className="font-bold text-slate-950 inline-flex items-center gap-1.5">
+                        {detailWire.isShield ? (
+                          'SHLD (Shield)'
+                        ) : detailWire.wireColorSuffix ? (
+                          <>
+                            <span
+                              className="w-3 h-3 rounded-xs border border-slate-500 inline-block"
+                              style={{ backgroundColor: detailColor?.hex || '#cbd5e1' }}
+                            />
+                            <span>
+                              {detailWire.wireColorSuffix}
+                              {detailWire.wireColorLabel ? ` · ${detailWire.wireColorLabel}` : ''}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Type</span>
+                      <span className="font-bold text-slate-950">{detailWire.wireType}</span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Gauge</span>
+                      <span className={detailWire.gaugeAwg ? 'font-bold text-slate-950' : 'font-sans text-slate-400'}>
+                        {detailWire.gaugeAwg || 'Chưa có trong file AWL'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Wire Part Number</span>
+                      <span className={detailWire.wirePn ? 'font-bold text-slate-950 text-right break-all' : 'font-sans text-slate-400'}>
+                        {detailWire.wirePn || 'Chưa có trong file AWL'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Length</span>
+                      <span className={detailWire.wireLength ? 'font-bold text-slate-950' : 'font-sans text-slate-400'}>
+                        {detailWire.wireLength || 'Chưa có trong file AWL'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Route</span>
+                      <span className={detailWire.wireRoute ? 'font-bold text-sky-800' : 'font-sans text-slate-400'}>
+                        {detailWire.wireRoute || 'Chưa có trong file AWL'}
+                      </span>
+                    </div>
+                    {detailWire.bundle && (
+                      <div className="px-3 py-2 flex items-center justify-between gap-3">
+                        <span className="font-sans text-slate-700 font-medium">Bundle</span>
+                        <span className="font-bold text-slate-950">{detailWire.bundle}</span>
+                      </div>
+                    )}
+                    <div className="px-3 py-2 flex items-start justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium shrink-0">
+                        Diagram Ref.
+                      </span>
+                      <div className="text-right space-y-0.5 min-w-0">
+                        {detailWire.diagramRef ? (
+                          <div className="font-bold text-sky-800">{detailWire.diagramRef}</div>
+                        ) : matchedAwmRefs.length > 0 ? (
+                          matchedAwmRefs.slice(0, 4).map((ref) => (
+                            <div key={ref.ataCode} className="leading-snug">
+                              <span className="font-bold text-sky-800">Ref. AWM {ref.ataCode}</span>
+                              {ref.title && (
+                                <span className="block font-sans text-[10px] text-slate-600 truncate max-w-[230px] ml-auto">
+                                  {ref.title}
+                                </span>
+                              )}
+                            </div>
+                          ))
+                        ) : detailWire.subAta ? (
+                          <span className="font-bold text-slate-900">
+                            ATA {detailWire.subAta}
+                          </span>
+                        ) : (
+                          <span className="font-sans text-slate-400">—</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Section 2: From Termination A */}
+                <div className="border border-slate-300 rounded-xl overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-950">
+                    From Termination A
+                  </div>
+                  <div className="divide-y divide-slate-200 font-mono bg-white">
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">FIN</span>
+                      <button
+                        type="button"
+                        disabled={!canJumpTo(detailWire.fromFin)}
+                        onClick={() => {
+                          if (canJumpTo(detailWire.fromFin)) {
+                            setDetailWire(null);
+                            commitFin(detailWire.fromFin);
+                          }
+                        }}
+                        className="font-extrabold text-sky-800 underline underline-offset-2 disabled:text-slate-950 disabled:no-underline"
+                      >
+                        {detailWire.fromFin}
+                      </button>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Connector</span>
+                      <span className="font-bold text-slate-950">{detailWire.fromConnector}</span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Contact Number</span>
+                      <span className="font-extrabold text-amber-800">{detailWire.fromPin}</span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium shrink-0">
+                        Contact Part Number
+                      </span>
+                      {detailWire.fromContactPn ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const w = detailWire;
+                            setDetailWire(null);
+                            onOpenEspmForWire(w.fromContactPn!, w);
+                          }}
+                          className="font-extrabold text-sky-800 underline underline-offset-2 text-right break-all"
+                        >
+                          {detailWire.fromContactPn}
+                        </button>
+                      ) : (
+                        <span className="font-sans text-slate-400 text-right">
+                          Chưa có trong file AWL
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Section 3: To Termination B */}
+                <div className="border border-slate-300 rounded-xl overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-100 border-b border-slate-300 text-xs font-bold text-slate-950">
+                    To Termination B
+                  </div>
+                  <div className="divide-y divide-slate-200 font-mono bg-white">
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">FIN</span>
+                      <button
+                        type="button"
+                        disabled={!canJumpTo(detailWire.toFin)}
+                        onClick={() => {
+                          if (canJumpTo(detailWire.toFin)) {
+                            setDetailWire(null);
+                            commitFin(detailWire.toFin);
+                          }
+                        }}
+                        className="font-extrabold text-sky-800 underline underline-offset-2 disabled:text-slate-950 disabled:no-underline"
+                      >
+                        {detailWire.toFin}
+                      </button>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Connector</span>
+                      <span className="font-bold text-slate-950">{detailWire.toConnector}</span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium">Contact Number</span>
+                      <span className="font-extrabold text-amber-800">{detailWire.toPin}</span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3">
+                      <span className="font-sans text-slate-700 font-medium shrink-0">
+                        Contact Part Number
+                      </span>
+                      {detailWire.toContactPn ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const w = detailWire;
+                            setDetailWire(null);
+                            onOpenEspmForWire(w.toContactPn!, w);
+                          }}
+                          className="font-extrabold text-sky-800 underline underline-offset-2 text-right break-all"
+                        >
+                          {detailWire.toContactPn}
+                        </button>
+                      ) : (
+                        <span className="font-sans text-slate-400 text-right">
+                          Chưa có trong file AWL
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {detailWire.viaPath.length > 0 && (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-700">
+                      Đi qua giắc trung gian (Via)
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                      {detailWire.viaPath.map((stop, idx) => (
+                        <React.Fragment key={`${stop}-${idx}`}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (canJumpTo(stop)) {
+                                setDetailWire(null);
+                                commitFin(stop);
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 font-bold text-sky-800"
+                          >
+                            {stop}
+                          </button>
+                          {idx < detailWire.viaPath.length - 1 && (
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                          )}
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {hasMissingExtendedFields && (
+                  <p className="text-[11px] text-slate-600 leading-relaxed px-0.5">
+                    File <span className="font-mono font-semibold">*_AWL.json.gz</span> hiện tại
+                    chưa xuất các cột <span className="font-mono">gauge</span>,{' '}
+                    <span className="font-mono">wire_pn</span>,{' '}
+                    <span className="font-mono">length</span>,{' '}
+                    <span className="font-mono">route</span>,{' '}
+                    <span className="font-mono">from_contact_pn</span>,{' '}
+                    <span className="font-mono">to_contact_pn</span> từ eDOC .db3. Khi bổ sung các
+                    cột này vào file AWL, bảng sẽ tự động hiển thị đầy đủ và bấm Contact PN để tra
+                    thẳng ESPM.
+                  </p>
+                )}
+              </div>
+
+              <div className="p-4 border-t border-slate-200 bg-slate-50 flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopyText(
+                      'SHEET_WIRE',
+                      [
+                        `Wire ${detailWire.wireNumber} | ${detailWire.wireType}${detailWire.wireColorSuffix ? '/' + detailWire.wireColorSuffix : ''}${detailWire.gaugeAwg ? ` | Gauge ${detailWire.gaugeAwg}` : ''}${detailWire.wirePn ? ` | PN ${detailWire.wirePn}` : ''}${detailWire.wireLength ? ` | Len ${detailWire.wireLength}` : ''}${detailWire.wireRoute ? ` | Route ${detailWire.wireRoute}` : ''}`,
+                        `From: ${detailWire.fromFin} / ${detailWire.fromConnector} / Pin ${detailWire.fromPin}${detailWire.fromContactPn ? ` / ${detailWire.fromContactPn}` : ''}`,
+                        `To: ${detailWire.toFin} / ${detailWire.toConnector} / Pin ${detailWire.toPin}${detailWire.toContactPn ? ` / ${detailWire.toContactPn}` : ''}`,
+                      ].join('\n')
+                    )
+                  }
+                  className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold text-slate-900 flex items-center justify-center gap-1.5"
+                >
+                  {copiedKey === 'SHEET_WIRE' ? (
+                    <>
+                      <Check className="w-4 h-4 text-emerald-700" />
+                      Đã copy
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-4 h-4" />
+                      Copy dây
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const w = detailWire;
+                    setDetailWire(null);
+                    onOpenEspmForWire(w.contactPn || w.fromContactPn || w.toContactPn || '', w);
+                  }}
+                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Wrench className="w-4 h-4" />
+                  Tra ESPM Tool
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ==================== SEARCHABLE VJC AIRCRAFT PICKER BOTTOM SHEET ==================== */}
+      {isAircraftPickerOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center"
-          onClick={() => setIsFleetSheetOpen(false)}
+          onClick={() => setIsAircraftPickerOpen(false)}
         >
           <div
-            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl max-h-[85dvh] flex flex-col overflow-hidden shadow-2xl"
+            className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl h-[85dvh] sm:max-h-[82dvh] flex flex-col overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="pt-2.5 pb-1 flex justify-center sm:hidden">
+            <div className="pt-2.5 pb-1 flex justify-center sm:hidden shrink-0">
               <div className="w-10 h-1.5 rounded-full bg-slate-300" />
             </div>
 
-            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-950">
-                Quản lý tàu bay &amp; FSN
-              </h2>
-              <button
-                type="button"
-                onClick={() => setIsFleetSheetOpen(false)}
-                aria-label="Đóng quản lý tàu bay"
-                className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+              <div>
+                <h2 className="text-sm font-bold text-slate-950">
+                  Chọn tàu bay VJC → FSN
+                </h2>
+                <p className="text-[11px] text-slate-600">
+                  {readyAircraftCount} / {fleet.length} tàu đã có gói dữ liệu eDOC
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAddTailForm((v) => !v);
+                    setFleetFormError(null);
+                  }}
+                  className="h-9 px-2.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800 flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Thêm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsAircraftPickerOpen(false)}
+                  aria-label="Đóng danh sách tàu bay"
+                  className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              <form onSubmit={handleSaveNewAircraft} className="space-y-3">
-                <div className="text-xs font-semibold text-slate-700">
-                  Thêm số hiệu tàu bay tương ứng với FSN
+            {/* Optional Add Custom Aircraft Form */}
+            {showAddTailForm && (
+              <form
+                onSubmit={handleSaveNewAircraft}
+                className="p-3.5 bg-slate-50 border-b border-slate-200 space-y-2.5 shrink-0"
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={newTailReg}
+                    onChange={(e) => setNewTailReg(e.target.value.toUpperCase())}
+                    placeholder="Số hiệu (VD: VN-A643)"
+                    className="h-10 px-3 rounded-lg bg-white border border-slate-300 font-mono text-sm font-bold text-slate-950 focus:border-sky-700 focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={newFsn}
+                    onChange={(e) => setNewFsn(e.target.value)}
+                    placeholder="FSN (VD: 321)"
+                    className="h-10 px-3 rounded-lg bg-white border border-slate-300 font-mono text-sm font-bold text-slate-950 focus:border-sky-700 focus:outline-none"
+                  />
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Số hiệu tàu bay
-                    </label>
-                    <input
-                      type="text"
-                      value={newTailReg}
-                      onChange={(e) => setNewTailReg(e.target.value.toUpperCase())}
-                      placeholder="VD: VN-A588"
-                      className="w-full h-11 px-3 rounded-xl border border-slate-300 font-mono text-sm font-bold text-slate-950 focus:border-sky-700 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      FSN
-                    </label>
-                    <input
-                      type="number"
-                      inputMode="numeric"
-                      value={newFsn}
-                      onChange={(e) => setNewFsn(e.target.value)}
-                      placeholder="321"
-                      className="w-full h-11 px-3 rounded-xl border border-slate-300 font-mono text-sm font-bold text-slate-950 focus:border-sky-700 focus:outline-none"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Dòng tàu bay
-                  </label>
+                <div className="grid grid-cols-3 gap-2">
                   <input
                     type="text"
                     value={newModel}
                     onChange={(e) => setNewModel(e.target.value)}
-                    placeholder="VD: A320-214 / A321NEO"
-                    className="w-full h-11 px-3 rounded-xl border border-slate-300 text-sm font-medium text-slate-950 focus:border-sky-700 focus:outline-none"
+                    placeholder="Model (321-211)"
+                    className="h-10 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-950 focus:border-sky-700 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={newMsn}
+                    onChange={(e) => setNewMsn(e.target.value)}
+                    placeholder="MSN"
+                    className="h-10 px-2.5 rounded-lg bg-white border border-slate-300 font-mono text-xs font-semibold text-slate-950 focus:border-sky-700 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={newEngine}
+                    onChange={(e) => setNewEngine(e.target.value)}
+                    placeholder="Engine"
+                    className="h-10 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-950 focus:border-sky-700 focus:outline-none"
                   />
                 </div>
                 {fleetFormError && (
@@ -1006,53 +1339,140 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
                 )}
                 <button
                   type="submit"
-                  className="w-full min-h-[44px] rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-sm font-bold transition-colors"
+                  className="w-full h-10 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold"
                 >
-                  Lưu tàu bay
+                  Lưu &amp; Chọn tàu bay này
                 </button>
               </form>
+            )}
 
-              <div className="space-y-1.5 pt-2 border-t border-slate-200">
-                <div className="text-xs font-semibold text-slate-700">
-                  Danh sách tàu bay hiện có
+            {/* Search Input + Filter Tabs */}
+            <div className="p-3 border-b border-slate-200 space-y-2.5 shrink-0">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={aircraftSearch}
+                  onChange={(e) => setAircraftSearch(e.target.value)}
+                  placeholder="Tìm VN-A643, 643, HS-VK..., FSN 321, MSN..."
+                  className="w-full h-11 pl-9 pr-9 bg-slate-50 border border-slate-300 focus:border-sky-700 focus:bg-white rounded-xl text-base sm:text-sm font-mono font-bold text-slate-950 placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
+                />
+                {aircraftSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setAircraftSearch('')}
+                    aria-label="Xóa tìm tàu bay"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-slate-500"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {!aircraftSearch && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAircraftTab('READY')}
+                    className={`min-h-[38px] rounded-lg border text-xs font-bold transition-colors ${
+                      aircraftTab === 'READY'
+                        ? 'bg-sky-700 border-sky-700 text-white'
+                        : 'bg-white border-slate-300 text-slate-800'
+                    }`}
+                  >
+                    Có data eDOC ({readyAircraftCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAircraftTab('ALL')}
+                    className={`min-h-[38px] rounded-lg border text-xs font-bold transition-colors ${
+                      aircraftTab === 'ALL'
+                        ? 'bg-sky-700 border-sky-700 text-white'
+                        : 'bg-white border-slate-300 text-slate-800'
+                    }`}
+                  >
+                    Toàn bộ VJC ({fleet.length})
+                  </button>
                 </div>
-                <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
-                  {fleet.map((ac) => (
+              )}
+            </div>
+
+            {/* Scrollable Aircraft List */}
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-200">
+              {filteredAircraftList.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-600">
+                  Không tìm thấy tàu bay nào khớp "{aircraftSearch}".
+                </div>
+              ) : (
+                filteredAircraftList.map(({ aircraft, match }) => {
+                  const isSelected = aircraft.id === selectedAircraft.id;
+                  const hasData = match.matchType !== 'NONE';
+                  return (
                     <div
-                      key={ac.id}
-                      className="px-3 py-2.5 flex items-center justify-between gap-2 bg-white"
+                      key={aircraft.id}
+                      className={`px-4 py-3 flex items-center justify-between gap-3 ${
+                        isSelected ? 'bg-sky-50' : 'bg-white hover:bg-slate-50'
+                      }`}
                     >
                       <button
                         type="button"
                         onClick={() => {
-                          onSelectAircraft(ac.id);
-                          setIsFleetSheetOpen(false);
+                          onSelectAircraft(aircraft.id);
+                          setIsAircraftPickerOpen(false);
                         }}
-                        className="flex-1 text-left min-w-0"
+                        className="flex-1 min-w-0 text-left"
                       >
-                        <div className="font-mono text-sm font-bold text-slate-950">
-                          {ac.tailReg}{' '}
-                          <span className="text-sky-800">· FSN {ac.fsn}</span>
+                        <div className="flex items-baseline gap-2">
+                          <span className="font-mono text-sm font-extrabold text-slate-950">
+                            {aircraft.tailReg}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-700">
+                            {aircraft.model}
+                          </span>
+                          {match.matchType === 'EXACT' && (
+                            <span className="text-[11px] font-bold text-emerald-700">
+                              · Trực tiếp
+                            </span>
+                          )}
+                          {match.matchType === 'BATCH' && (
+                            <span className="text-[11px] font-semibold text-sky-700">
+                              · Cùng lô
+                            </span>
+                          )}
                         </div>
-                        <div className="text-xs text-slate-600 truncate">
-                          {ac.model}
-                          {ac.dataFileName ? ` · ${ac.dataFileName}` : ''}
+                        <div className="text-[11px] font-mono text-slate-600 mt-0.5 truncate">
+                          {aircraft.msn ? `MSN ${aircraft.msn} · ` : ''}
+                          {aircraft.engine}
+                          {aircraft.engine ? ' · ' : ''}
+                          Lô {aircraft.fsnBatch.label}
                         </div>
                       </button>
-                      {ac.isCustom && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteCustomAircraft(ac.id)}
-                          aria-label={`Xóa ${ac.tailReg}`}
-                          className="w-10 h-10 rounded-lg flex items-center justify-center text-slate-500 hover:text-red-700"
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div
+                          className={`px-2.5 py-1.5 rounded-lg font-mono text-xs font-extrabold border ${
+                            hasData
+                              ? 'bg-sky-50 border-sky-300 text-sky-900'
+                              : 'bg-slate-100 border-slate-200 text-slate-500'
+                          }`}
                         >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
+                          FSN {formatFsnDisplay(aircraft.fsn)}
+                        </div>
+                        {aircraft.isCustom && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCustomAircraft(aircraft.id)}
+                            aria-label={`Xóa tàu ${aircraft.tailReg}`}
+                            className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-500 hover:text-red-700 hover:bg-red-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  ))}
-                </div>
-              </div>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

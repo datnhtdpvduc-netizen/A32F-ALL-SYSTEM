@@ -1,8 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, FolderGit2 } from 'lucide-react';
 import { AvionicsDataset, ParsedWireEntry } from './types/avionics';
-import { parseFlexibleAvionicsJson } from './utils/jsonSchemaParser';
-import { generateFullFsn321Dataset } from './utils/fullFsn321Generator';
 import {
   getInitialGitHubConfig,
   saveGitHubConfig,
@@ -11,7 +9,12 @@ import {
 import {
   AircraftFleetEntry,
   buildMergedAircraftFleet,
+  DEFAULT_AIRCRAFT_ID,
+  formatFsnDisplay,
+  getFsnBatchForNumber,
+  groupLocalEdocPackages,
   loadCustomFleetEntries,
+  resolveEdocPackageForAircraft,
   saveCustomFleetEntries,
 } from './config/aircraftFleet';
 import { clearAllCachedDatasets } from './utils/datasetCache';
@@ -20,10 +23,14 @@ import {
   GitHubJsonFile,
   GitHubLoadProgress,
   loadAvionicsFromGitHubFolder,
-  loadAvionicsFromLocalRepoFolder,
   loadSingleLocalRepoFile,
   LocalRepoManifestFile,
 } from './utils/githubLoader';
+import {
+  clearSplitEdocCache,
+  LoadedSplitEdocBundle,
+  loadSplitEdocPackage,
+} from './utils/edocSplitLoader';
 import { buildWorkbenchIndexes } from './utils/wireCatalogEngine';
 import { MobileWireLookup } from './components/MobileWireLookup';
 import { EspmToolingView } from './components/EspmToolingView';
@@ -32,16 +39,21 @@ import { GitHubSourceModal } from './components/GitHubSourceModal';
 type ActiveTab = 'WIRING' | 'ESPM';
 
 export default function App() {
-  // Dataset & Data Source State
-  const [dataset, setDataset] = useState<AvionicsDataset>(() =>
-    generateFullFsn321Dataset()
-  );
+  // Local repo manifest & split eDOC bundles (per FSN package)
   const [localManifestFiles, setLocalManifestFiles] = useState<LocalRepoManifestFile[]>([]);
+  const [activeSplitBundle, setActiveSplitBundle] = useState<LoadedSplitEdocBundle | null>(null);
+  const splitBundleCacheRef = useRef<Map<string, LoadedSplitEdocBundle>>(new Map());
+
+  // Legacy fallback dataset (only used if user connects an external GitHub combined JSON)
+  const [legacyDataset, setLegacyDataset] = useState<AvionicsDataset | null>(null);
+
+  // VJC 121-aircraft fleet + custom tail entries
   const [customFleet, setCustomFleet] = useState<AircraftFleetEntry[]>(() =>
     loadCustomFleetEntries()
   );
-  const [selectedAircraftId, setSelectedAircraftId] = useState<string>('aircraft-fsn-321');
+  const [selectedAircraftId, setSelectedAircraftId] = useState<string>(DEFAULT_AIRCRAFT_ID);
 
+  // Data source modal & loading state
   const [githubConfig, setGithubConfig] = useState<SavedGitHubConfig | null>(() =>
     getInitialGitHubConfig()
   );
@@ -58,46 +70,113 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('WIRING');
   const [selectedFin, setSelectedFin] = useState<string>('17LV');
   const [selectedWire, setSelectedWire] = useState<ParsedWireEntry | null>(null);
-  const [espmContactPn, setEspmContactPn] = useState<string>('EN3155-019F1618');
+  const [espmContactPn, setEspmContactPn] = useState<string>('EN3155-018M1618');
 
-  const indexes = useMemo(() => buildWorkbenchIndexes(dataset), [dataset]);
+  const fleet = useMemo(() => buildMergedAircraftFleet(customFleet), [customFleet]);
 
-  const fleet = useMemo(
-    () =>
-      buildMergedAircraftFleet(
-        localManifestFiles,
-        customFleet,
-        dataset.aircraft_fsn,
-        dataset.aircraft_model
-      ),
-    [localManifestFiles, customFleet, dataset.aircraft_fsn, dataset.aircraft_model]
+  const edocPackages = useMemo(
+    () => groupLocalEdocPackages(localManifestFiles),
+    [localManifestFiles]
   );
 
   const selectedAircraft = useMemo(() => {
     const found = fleet.find((f) => f.id === selectedAircraftId);
     if (found) return found;
-    const byFsn = fleet.find((f) => f.fsn === dataset.aircraft_fsn);
-    return byFsn || fleet[0];
-  }, [fleet, selectedAircraftId, dataset.aircraft_fsn]);
+    return fleet.find((f) => f.id === DEFAULT_AIRCRAFT_ID) || fleet[0];
+  }, [fleet, selectedAircraftId]);
 
-  const hasDataForSelectedAircraft = selectedAircraft.fsn === dataset.aircraft_fsn;
+  const aircraftMatch = useMemo(
+    () => resolveEdocPackageForAircraft(selectedAircraft, edocPackages),
+    [selectedAircraft, edocPackages]
+  );
 
-  const applyLoadedDataset = useCallback((newDataset: AvionicsDataset) => {
-    setDataset(newDataset);
-    setSelectedWire(null);
+  const legacyIndexes = useMemo(
+    () => (legacyDataset ? buildWorkbenchIndexes(legacyDataset) : null),
+    [legacyDataset]
+  );
 
-    const nodeIds = new Set(newDataset.nodes.map((n) => n.id));
-    const preferred = ['17LV', '15LV', '1CA1', '1WT1', '1FP1'];
-    const firstPreferred = preferred.find((fin) => nodeIds.has(fin));
-    const fallback =
-      firstPreferred ||
-      newDataset.nodes.find((n) => n.type === 'COMPUTER')?.id ||
-      newDataset.nodes[0]?.id ||
-      '17LV';
+  // Load local split AWL + ESPM package whenever matched package changes
+  const loadPackageForKey = useCallback(
+    async (pkgKey: string, forceRefresh = false) => {
+      const pkg = edocPackages.find((p) => p.key === pkgKey);
+      if (!pkg) return;
 
-    setSelectedFin((prev) => (prev && nodeIds.has(prev) ? prev : fallback));
-  }, []);
+      // Return immediately from in-memory cache if already loaded for this FSN batch
+      if (!forceRefresh) {
+        const memCached = splitBundleCacheRef.current.get(pkg.key);
+        if (memCached) {
+          setActiveSplitBundle(memCached);
+          setLegacyDataset(null);
+          setLoadedFilePaths(memCached.loadedFiles);
+          setLoadedFromCache(memCached.fromCache);
+          setLoadError(null);
+          return;
+        }
+      }
 
+      setIsLoadingData(true);
+      setLoadError(null);
+
+      try {
+        // Priority path: split *_AWL.json.gz + *_ESPM.json.gz
+        if (pkg.awlFile || pkg.espmFile) {
+          const bundle = await loadSplitEdocPackage(pkg, {
+            forceRefresh,
+            onProgress: (p) => setLoadProgress(p),
+          });
+          splitBundleCacheRef.current.set(pkg.key, bundle);
+          setActiveSplitBundle(bundle);
+          setLegacyDataset(null);
+          setLoadedFilePaths(bundle.loadedFiles);
+          setLoadedFromCache(bundle.fromCache);
+
+          // Ensure selected FIN exists in the newly loaded AWL index
+          if (bundle.awlIndex) {
+            setSelectedFin((prev) => {
+              if (
+                prev &&
+                (bundle.awlIndex!.equipmentsByFin.has(prev) ||
+                  bundle.awlIndex!.wiresByFin.has(prev))
+              ) {
+                return prev;
+              }
+              const preferred = ['17LV', '15LV', '1CA1', '1WT1', '1FP1'];
+              return (
+                preferred.find((f) => bundle.awlIndex!.wiresByFin.has(f)) ||
+                bundle.awlIndex!.searchableFins.find((f) => f.wireCount > 0)?.fin ||
+                '17LV'
+              );
+            });
+          }
+          return;
+        }
+
+        // Legacy combined single file fallback if a package has only combined JSON
+        if (pkg.combinedFile) {
+          const res = await loadSingleLocalRepoFile(pkg.combinedFile, {
+            forceRefresh,
+            onProgress: (p) => setLoadProgress(p),
+          });
+          setActiveSplitBundle(null);
+          setLegacyDataset(res.dataset);
+          setLoadedFilePaths([pkg.combinedFile.name]);
+          setLoadedFromCache(res.fromCache);
+        }
+      } catch (err) {
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : `Lỗi đọc gói dữ liệu eDOC (${pkg.key}).`
+        );
+      } finally {
+        setIsLoadingData(false);
+        setLoadProgress(null);
+      }
+    },
+    [edocPackages]
+  );
+
+  // External GitHub folder connection (optional override via Data modal)
   const handleConnectAndLoadGitHub = useCallback(
     async (config: SavedGitHubConfig, forceRefresh = false) => {
       setIsLoadingData(true);
@@ -135,8 +214,8 @@ export default function App() {
         setLoadedFilePaths(result.loadedFiles.map((f) => f.path));
         setResolvedBranch(result.resolvedBranch);
         setLoadedFromCache(result.fromCache);
-
-        applyLoadedDataset(result.dataset);
+        setActiveSplitBundle(null);
+        setLegacyDataset(result.dataset);
       } catch (err) {
         setLoadError(
           err instanceof Error ? err.message : 'Không thể tải dữ liệu JSON từ GitHub.'
@@ -146,128 +225,78 @@ export default function App() {
         setLoadProgress(null);
       }
     },
-    [applyLoadedDataset]
+    []
   );
 
-  const handleResetToEmbedded = useCallback(() => {
+  const handleResetToLocalEdoc = useCallback(() => {
     saveGitHubConfig(null);
     setGithubConfig(null);
     setGithubFiles([]);
-    setLoadedFilePaths([]);
     setResolvedBranch(null);
-    setLoadedFromCache(false);
+    setLegacyDataset(null);
     setLoadError(null);
-    setLoadProgress(null);
-    applyLoadedDataset(generateFullFsn321Dataset());
-  }, [applyLoadedDataset]);
+    if (aircraftMatch.pkg) {
+      loadPackageForKey(aircraftMatch.pkg.key, false);
+    }
+  }, [aircraftMatch.pkg, loadPackageForKey]);
 
   const handleClearCache = useCallback(async () => {
-    await clearAllCachedDatasets();
+    splitBundleCacheRef.current.clear();
+    await Promise.all([clearSplitEdocCache(), clearAllCachedDatasets()]);
     setLoadedFromCache(false);
-  }, []);
+    if (aircraftMatch.pkg) {
+      loadPackageForKey(aircraftMatch.pkg.key, true);
+    }
+  }, [aircraftMatch.pkg, loadPackageForKey]);
 
-  // Load local / GitHub eDOC dataset on boot
+  // Boot: scan public/avionics-data/manifest.json
   useEffect(() => {
     let isMounted = true;
-    const initialGh = getInitialGitHubConfig();
-
     fetchLocalRepoManifest().then((files) => {
       if (isMounted) setLocalManifestFiles(files);
     });
-
-    if (initialGh && initialGh.autoLoad) {
-      handleConnectAndLoadGitHub(initialGh, false);
-      return () => {
-        isMounted = false;
-      };
-    }
-
-    const loadLocalSources = async () => {
-      try {
-        setIsLoadingData(true);
-        const repoResult = await loadAvionicsFromLocalRepoFolder({
-          onProgress: (p) => {
-            if (isMounted) setLoadProgress(p);
-          },
-        });
-        if (!isMounted) return;
-        if (repoResult && repoResult.dataset.nodes.length > 0) {
-          setLoadedFromCache(repoResult.fromCache);
-          setLoadError(null);
-          applyLoadedDataset(repoResult.dataset);
-          return;
-        }
-      } catch (err) {
-        if (isMounted) {
-          setLoadError(
-            err instanceof Error
-              ? err.message
-              : 'Lỗi đọc dữ liệu trong public/avionics-data/'
-          );
-        }
-      } finally {
-        if (isMounted) {
-          setIsLoadingData(false);
-          setLoadProgress(null);
-        }
-      }
-
-      try {
-        const res = await fetch('/a320_fsn321_full_ata.json');
-        if (!res.ok) return;
-        const rawJson = await res.json();
-        if (!isMounted) return;
-        const { dataset: parsedData } = parseFlexibleAvionicsJson(rawJson);
-        if (parsedData.nodes.length > 0) {
-          applyLoadedDataset(parsedData);
-        }
-      } catch {
-        // Keep embedded dataset
-      }
-    };
-
-    loadLocalSources();
     return () => {
       isMounted = false;
     };
-  }, [handleConnectAndLoadGitHub, applyLoadedDataset]);
+  }, []);
 
-  const handleSelectAircraft = useCallback(
-    async (aircraftId: string) => {
-      setSelectedAircraftId(aircraftId);
-      const target = fleet.find((f) => f.id === aircraftId);
-      if (!target || !target.dataFileName) return;
-
-      const manifestMatch = localManifestFiles.find((f) => f.name === target.dataFileName);
-      if (!manifestMatch) return;
-      if (target.fsn === dataset.aircraft_fsn) return;
-
-      try {
-        setIsLoadingData(true);
-        setLoadError(null);
-        const result = await loadSingleLocalRepoFile(manifestMatch, {
-          onProgress: (p) => setLoadProgress(p),
-        });
-        setLoadedFromCache(result.fromCache);
-        applyLoadedDataset(result.dataset);
-      } catch (err) {
-        setLoadError(
-          err instanceof Error
-            ? err.message
-            : `Không thể nạp dữ liệu cho FSN ${target.fsn}.`
-        );
-      } finally {
-        setIsLoadingData(false);
-        setLoadProgress(null);
+  // Automatically load the matching FSN package whenever manifest or selected aircraft changes
+  useEffect(() => {
+    if (githubConfig?.autoLoad) {
+      handleConnectAndLoadGitHub(githubConfig, false);
+      return;
+    }
+    if (aircraftMatch.pkg) {
+      if (activeSplitBundle?.packageKey !== aircraftMatch.pkg.key) {
+        loadPackageForKey(aircraftMatch.pkg.key, false);
       }
-    },
-    [fleet, localManifestFiles, dataset.aircraft_fsn, applyLoadedDataset]
-  );
+    }
+  }, [
+    aircraftMatch.pkg,
+    activeSplitBundle?.packageKey,
+    githubConfig,
+    handleConnectAndLoadGitHub,
+    loadPackageForKey,
+  ]);
+
+  const handleSelectAircraft = useCallback((aircraftId: string) => {
+    setSelectedAircraftId(aircraftId);
+    setSelectedWire(null);
+  }, []);
 
   const handleAddCustomAircraft = useCallback(
-    (entry: Omit<AircraftFleetEntry, 'id' | 'isCustom'>) => {
+    (entry: { tailReg: string; model: string; fsn: number; msn: string; engine: string }) => {
       const id = `custom-${Date.now()}`;
-      const newEntry: AircraftFleetEntry = { ...entry, id, isCustom: true };
+      const newEntry: AircraftFleetEntry = {
+        id,
+        tailReg: entry.tailReg,
+        model: entry.model,
+        fsn: entry.fsn,
+        msn: entry.msn,
+        engine: entry.engine,
+        fsnBatch: getFsnBatchForNumber(entry.fsn),
+        isCustom: true,
+      };
       setCustomFleet((prev) => {
         const next = [newEntry, ...prev];
         saveCustomFleetEntries(next);
@@ -284,7 +313,7 @@ export default function App() {
       saveCustomFleetEntries(next);
       return next;
     });
-    setSelectedAircraftId('aircraft-fsn-321');
+    setSelectedAircraftId(DEFAULT_AIRCRAFT_ID);
   }, []);
 
   const handleOpenEspmForWire = useCallback((contactPn: string, wire: ParsedWireEntry) => {
@@ -296,11 +325,21 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  // Only expose active bundle's AWL/ESPM if it matches the selected aircraft's FSN batch
+  const activeAwlForAircraft =
+    aircraftMatch.pkg && activeSplitBundle?.packageKey === aircraftMatch.pkg.key
+      ? activeSplitBundle.awlIndex
+      : null;
+
+  const activeEspmDocs = activeSplitBundle?.espmDocuments || [];
+  const activeEspmFsnLabel = activeSplitBundle
+    ? `FSN ${formatFsnDisplay(activeSplitBundle.fsn)}`
+    : undefined;
+
   return (
     <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-950">
-      {/* ==================== COMPACT MOBILE-FIRST TOP BAR (48px <= 15% cap) ==================== */}
+      {/* ==================== COMPACT MOBILE-FIRST TOP BAR (48px) ==================== */}
       <header className="sticky top-0 z-40 h-12 shrink-0 flex items-center justify-between gap-4 sm:gap-8 px-3.5 sm:px-5 bg-white/95 backdrop-blur-md border-b border-slate-300">
-        {/* Zone 1: Single text element wordmark */}
         <a
           href="#tra-fin"
           onClick={(e) => {
@@ -309,10 +348,9 @@ export default function App() {
           }}
           className="text-sm font-extrabold tracking-tight text-slate-950 whitespace-nowrap shrink-0 font-mono"
         >
-          AWL Mobile
+          VJC AWL
         </a>
 
-        {/* Zone 2: Clean single-line navigation links */}
         <nav className="flex items-center gap-5 text-xs sm:text-sm font-semibold text-slate-700">
           <a
             href="#tra-fin"
@@ -340,11 +378,10 @@ export default function App() {
                 : 'hover:text-slate-950'
             }`}
           >
-            ESPM Tool
+            ESPM ({activeEspmDocs.length})
           </a>
         </nav>
 
-        {/* Zone 3: 1 Primary Action Button */}
         <div className="flex items-center shrink-0">
           <button
             type="button"
@@ -357,7 +394,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Compact inline loading / error bar (never sticky, flows naturally) */}
+      {/* Compact inline loading / error bar */}
       {isLoadingData && loadProgress && (
         <div className="w-full max-w-5xl mx-auto px-3 sm:px-5 pt-2.5">
           <div className="bg-white border border-sky-300 rounded-xl px-3 py-2 space-y-1">
@@ -397,15 +434,22 @@ export default function App() {
         {activeTab === 'WIRING' ? (
           <MobileWireLookup
             fleet={fleet}
+            edocPackages={edocPackages}
             selectedAircraft={selectedAircraft}
-            loadedDatasetFsn={dataset.aircraft_fsn}
-            hasDataForSelectedAircraft={hasDataForSelectedAircraft}
+            aircraftMatch={aircraftMatch}
+            awlIndex={activeAwlForAircraft}
+            awmRefsBySubAta={
+              aircraftMatch.pkg && activeSplitBundle?.packageKey === aircraftMatch.pkg.key
+                ? activeSplitBundle.awmRefsBySubAta
+                : undefined
+            }
+            legacyIndexes={legacyIndexes}
+            legacyNodes={legacyDataset?.nodes || []}
+            espmDocCount={activeEspmDocs.length}
             onSelectAircraft={handleSelectAircraft}
             onAddCustomAircraft={handleAddCustomAircraft}
             onDeleteCustomAircraft={handleDeleteCustomAircraft}
             onOpenDataSource={() => setIsGitHubModalOpen(true)}
-            indexes={indexes}
-            allNodes={dataset.nodes}
             selectedFin={selectedFin}
             onSelectFin={setSelectedFin}
             onOpenEspmForWire={handleOpenEspmForWire}
@@ -416,6 +460,8 @@ export default function App() {
               contactPn={espmContactPn}
               onContactPnChange={setEspmContactPn}
               contextWire={selectedWire}
+              espmDocuments={activeEspmDocs}
+              espmFsnLabel={activeEspmFsnLabel}
               compact={false}
             />
           </div>
@@ -435,7 +481,7 @@ export default function App() {
         progress={loadProgress}
         errorMessage={loadError}
         onConnectAndLoad={handleConnectAndLoadGitHub}
-        onResetToEmbedded={handleResetToEmbedded}
+        onResetToEmbedded={handleResetToLocalEdoc}
         onClearCache={handleClearCache}
       />
     </div>
