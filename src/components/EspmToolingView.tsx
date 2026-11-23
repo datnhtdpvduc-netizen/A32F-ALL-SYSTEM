@@ -1,26 +1,40 @@
 import React, { useMemo, useState } from 'react';
 import {
-  BookOpen,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronRight,
   ClipboardList,
   Copy,
   FileText,
   Maximize2,
   Search,
+  ShieldCheck,
   Wrench,
   X,
 } from 'lucide-react';
 import {
   decodeContactPartNumber,
   ESPM_QUICK_PRESETS,
+  resolveColorHex,
 } from '../data/espmDatabase';
+import {
+  decodeBinDigits,
+  lookupM39029ByInput,
+  matchDmcToolsForEspmContact,
+  resolveDmcEquivalent,
+} from '../data/dmcToolingGuide';
 import { ParsedWireEntry } from '../types/avionics';
 import {
   EdocEspmDocument,
   searchEspmDocuments,
 } from '../utils/edocSplitLoader';
 import { ContactDiagramSvg } from './ContactDiagramSvg';
+import {
+  DmcBinDecoderView,
+  DmcMatchedToolsStrip,
+  DmcToolLibraryView,
+} from './DmcReferencePanel';
 
 interface EspmToolingViewProps {
   contactPn: string;
@@ -33,13 +47,31 @@ interface EspmToolingViewProps {
 }
 
 const ESPM_DOC_QUICK_TOPICS = [
+  { label: 'EN3155-016', query: 'EN3155-016' },
   { label: 'EN3155-018', query: 'EN3155-018' },
   { label: 'EN3155-019', query: 'EN3155-019' },
-  { label: 'M81969 (Extract)', query: 'M81969' },
-  { label: 'M22520 (Crimp)', query: 'M22520' },
-  { label: '20-48-21 Contacts', query: '20-48-21' },
-  { label: '20-53 Tooling', query: '20-53' },
+  { label: 'M81969', query: 'M81969' },
+  { label: 'M22520', query: 'M22520' },
+  { label: '20-48-21', query: '20-48-21' },
+  { label: '20-48-25', query: '20-48-25' },
 ];
+
+function extractNumericAwg(raw?: string): string | null {
+  if (!raw) return null;
+  const m = String(raw).match(/\b(\d{1,2})\b/);
+  return m ? m[1] : null;
+}
+
+function doesCrimpingGaugeMatch(rowGauge: string, wireAwgNum: string | null): boolean {
+  if (!wireAwgNum) return false;
+  const tokens = rowGauge.match(/\b\d{1,2}\b/g);
+  if (!tokens) return false;
+  // Avoid matching "2x24" as "2"
+  const cleanTokens = rowGauge
+    .replace(/2\s*x\s*(\d{1,2})/gi, '$1')
+    .match(/\b\d{1,2}\b/g);
+  return Boolean(cleanTokens && cleanTokens.includes(wireAwgNum));
+}
 
 export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
   contactPn,
@@ -50,6 +82,7 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
   compact = false,
   onExpandFullView,
 }) => {
+  const [activeSubTab, setActiveSubTab] = useState<'espm' | 'bin' | 'library'>('espm');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [manualQueryOverride, setManualQueryOverride] = useState<string>('');
   const [readingDoc, setReadingDoc] = useState<{
@@ -59,8 +92,13 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
   const [inDocSearch, setInDocSearch] = useState<string>('');
 
   const decoded = useMemo(() => decodeContactPartNumber(contactPn), [contactPn]);
+  const wireAwgNum = useMemo(
+    () => extractNumericAwg(contextWire?.gaugeAwg),
+    [contextWire?.gaugeAwg]
+  );
+  const matchedDmcTools = useMemo(() => matchDmcToolsForEspmContact(decoded), [decoded]);
+  const directBinMatch = useMemo(() => lookupM39029ByInput(contactPn), [contactPn]);
 
-  // Real Airbus ESPM document search: uses manual override if typed, else automatically uses extracted Standard PN (e.g. EN3155-018)
   const effectiveDocQuery = manualQueryOverride.trim() || decoded.standardPn;
 
   const espmHits = useMemo(
@@ -77,103 +115,58 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
   };
 
   const handleCopyToolCribSheet = () => {
-    const lines = [
-      `AIRBUS ESPM TOOL CRIB REQUEST — ${decoded.rawPn}`,
-      `Standard PN: ${decoded.standardPn} (${decoded.family.espmChapter})`,
-      `Contact: ${decoded.genderLabel} · Cavity Size ${decoded.contactSize} · Barrel Size ${decoded.wireBarrelSize}`,
-      contextWire
-        ? `Wire Context: FIN ${contextWire.localFin} | Wire ${contextWire.wireNumber} (${contextWire.wireType}) | Plug/Pin ${contextWire.localPlug}/${contextWire.localPin}`
-        : null,
-      `--------------------------------------------------`,
-      `1. Insert/Extract (Plastic): ${decoded.tooling.insertExtractPlasticPn} [${decoded.tooling.insertExtractPlasticColor}]`,
-      `2. Insert/Extract (Metal):   ${decoded.tooling.insertExtractMetalPn}`,
-      `3. Crimping Tool:            ${decoded.tooling.crimpToolPn}`,
-      `4. Positioner / Turret:      ${decoded.tooling.positionerOrTurretPn}`,
-      `5. Selector Setting:         ${decoded.recommendedSelector}`,
-      `6. Go/No-Go Gage:            ${decoded.tooling.goNoGoGagePn}`,
-      `7. Wire Strip Tool:          ${decoded.tooling.stripToolPn} (Blade: ${decoded.tooling.stripBladePn})`,
-      `8. Strip Length:             ${decoded.tooling.stripLengthMm}`,
-      `9. Sealing Plug:             ${decoded.tooling.sealingPlugPn}`,
-      `10. Pull Test Min:           ${decoded.tooling.pullTestMinN}`,
-    ].filter(Boolean);
+    const lines: string[] = [
+      `AIRBUS ESPM TOOL CRIB — ${decoded.rawPn}`,
+      `Standard PN: ${decoded.standardPn} | Source: ${decoded.officialSource || decoded.family.espmChapter}`,
+      `Type: ${decoded.genderLabel} | Size ${decoded.contactSize} / Barrel ${decoded.wireBarrelSize} | Wire: ${decoded.permittedWireGauge}`,
+    ];
+    if (contextWire) {
+      lines.push(
+        `Wire Context: FIN ${contextWire.localFin} | Wire ${contextWire.wireNumber} (${contextWire.wireType}${contextWire.gaugeAwg ? ` · AWG ${contextWire.gaugeAwg}` : ''}) | ${contextWire.localPlug}/${contextWire.localPin}`
+      );
+    }
+    if (decoded.officialVerified) {
+      lines.push('--------------------------------------------------');
+      if (decoded.colorRingRows.length > 0) {
+        lines.push(
+          `Color Rings: ${decoded.colorRingRows
+            .map((r) => `${r.spec}: ${[r.ringA, r.ringB, r.ringC].filter(Boolean).join('/')}`)
+            .join(' | ')}`
+        );
+      }
+      if (decoded.insertionExtractionRows.length > 0) {
+        lines.push('Insertion / Extraction Tools:');
+        for (const r of decoded.insertionExtractionRows) {
+          lines.push(`  - [${r.characteristics} / ${r.utilization}] ${r.norm} ${r.pn} (${r.color})`);
+        }
+      }
+      if (decoded.strippingRows.length > 0) {
+        lines.push('Wire Stripping:');
+        for (const r of decoded.strippingRows) {
+          lines.push(
+            `  - ${r.wireGauge}: ${r.lengthMm} | ${r.pn}${r.die ? ` (Die ${r.die} ${r.color || ''})` : ''}`
+          );
+        }
+      }
+      if (decoded.crimpingRows.length > 0) {
+        lines.push('Hand Crimping Tools:');
+        const matchingRows = wireAwgNum
+          ? decoded.crimpingRows.filter((r) => doesCrimpingGaugeMatch(r.wireGauge, wireAwgNum))
+          : [];
+        const targetRows = matchingRows.length > 0 ? matchingRows : decoded.crimpingRows;
+        for (const r of targetRows) {
+          lines.push(
+            `  - AWG ${r.wireGauge}: ${r.toolPn} + ${r.posPn}${r.posColor !== '-' ? ` (${r.posColor})` : ''} -> Selector #${r.selector}`
+          );
+        }
+      }
+    } else {
+      lines.push(`Note: ${decoded.unverifiedChapterNote || 'Check official ESPM manual.'}`);
+    }
 
     handleCopy('TOOL_CRIB', lines.join('\n'));
   };
 
-  const toolingRows = [
-    {
-      key: 'extract_plastic',
-      category: 'Tool rút / cắm (Nhựa)',
-      pn: decoded.tooling.insertExtractPlasticPn,
-      detail: `${decoded.tooling.insertExtractPlasticColor} · ${decoded.family.releaseType}`,
-      accent: true,
-    },
-    {
-      key: 'extract_metal',
-      category: 'Tool rút / cắm (Kim loại)',
-      pn: decoded.tooling.insertExtractMetalPn,
-      detail: 'Dùng khi giắc chặt hoặc mật độ chân cao (ESPM 20-53-21)',
-      accent: false,
-    },
-    {
-      key: 'crimp_tool',
-      category: 'Kìm ép cốt (Crimping Tool)',
-      pn: decoded.tooling.crimpToolPn,
-      detail: decoded.tooling.crimpToolModel,
-      accent: true,
-    },
-    {
-      key: 'positioner',
-      category: 'Đầu định vị (Positioner / Turret)',
-      pn: decoded.tooling.positionerOrTurretPn,
-      detail: `${decoded.recommendedSelector} · Gage kiểm chuẩn: ${decoded.tooling.goNoGoGagePn}`,
-      accent: false,
-    },
-    {
-      key: 'strip_tool',
-      category: 'Kìm tuốt dây (Strip Tool)',
-      pn: decoded.tooling.stripToolPn,
-      detail: `Lưỡi dao: ${decoded.tooling.stripBladePn} · Chiều dài tuốt: ${decoded.tooling.stripLengthMm}`,
-      accent: false,
-    },
-    {
-      key: 'sealing_plug',
-      category: 'Nút bịt lỗ trống (Sealing Plug)',
-      pn: decoded.tooling.sealingPlugPn,
-      detail: `Lực kéo kiểm tra (Pull Test): ${decoded.tooling.pullTestMinN}`,
-      accent: false,
-    },
-  ];
-
-  const b2Steps = [
-    {
-      step: '01',
-      title: 'Ngắt nguồn & xác nhận chân',
-      desc: `Mở CB cấp nguồn, đối chiếu Plug/Pin trên AWL/AWM và kiểm tra chiều mũi tên trên giắc (${decoded.family.releaseType}).`,
-    },
-    {
-      step: '02',
-      title: 'Rút contact (Extraction)',
-      desc: `Lồng đầu màu Trắng/Rút của ${decoded.tooling.insertExtractPlasticPn.split(' ')[0]} ôm sát dây từ phía sau, đẩy thẳng cho tới khi mở lẫy giữ rồi rút cả dây + tool ra đồng thời.`,
-    },
-    {
-      step: '03',
-      title: 'Tuốt dây đúng chuẩn',
-      desc: `Dùng ${decoded.tooling.stripToolPn.split('/')[0].trim()} (lưỡi ${decoded.tooling.stripBladePn.split(' ')[0]}), tuốt đúng ${decoded.tooling.stripLengthMm}, không làm xước sợi lõi đồng.`,
-    },
-    {
-      step: '04',
-      title: 'Ép cốt & kiểm tra lỗ quan sát',
-      desc: `Kiểm chuẩn kìm ${decoded.tooling.crimpToolPn.split(' ')[0]} bằng ${decoded.tooling.goNoGoGagePn}, chỉnh ${decoded.recommendedSelector}, ép hết hành trình bánh cóc và soi thấy lõi đồng qua Inspection Hole.`,
-    },
-    {
-      step: '05',
-      title: 'Cắm lại & kiểm tra kéo nhẹ',
-      desc: `Dùng đầu màu Insert đẩy contact vào lỗ cavity tới khi nghe tiếng "click", kéo nhẹ dây xác nhận đã khóa chốt giữ. Lỗ trống bịt bằng ${decoded.tooling.sealingPlugPn.split(' ')[0]}.`,
-    },
-  ];
-
-  // Format reader content with highlighted search matches
   const readerLines = useMemo(() => {
     if (!readingDoc) return [];
     const term = (inDocSearch.trim() || readingDoc.highlightTerm).toUpperCase();
@@ -181,12 +174,9 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
-    // Cap rendered lines if a huge glossary doc is opened, unless filtered
     if (inDocSearch.trim()) {
-      const matched = rawLines.filter((l) => l.toUpperCase().includes(term));
-      return matched.slice(0, 200);
+      return rawLines.filter((l) => l.toUpperCase().includes(term)).slice(0, 200);
     }
-    // If document is very long (>180 lines) and has a highlight term, center around first match
     if (rawLines.length > 180 && term) {
       const firstMatchIdx = rawLines.findIndex((l) => l.toUpperCase().includes(term));
       if (firstMatchIdx > 15) {
@@ -199,9 +189,7 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
   const renderHighlighted = (text: string, term: string) => {
     const cleanTerm = term.trim();
     if (!cleanTerm) return text;
-    const upper = text.toUpperCase();
-    const target = cleanTerm.toUpperCase();
-    const idx = upper.indexOf(target);
+    const idx = text.toUpperCase().indexOf(cleanTerm.toUpperCase());
     if (idx === -1) return text;
     return (
       <>
@@ -211,6 +199,22 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
         </mark>
         {text.slice(idx + cleanTerm.length)}
       </>
+    );
+  };
+
+  const renderColorPill = (colorName?: string) => {
+    if (!colorName || colorName === '-') return <span className="text-slate-400">—</span>;
+    if (colorName.toUpperCase() === 'NONE') {
+      return <span className="text-slate-600 font-semibold">Không vòng màu</span>;
+    }
+    return (
+      <span className="inline-flex items-center gap-1.5 font-mono font-bold text-slate-950">
+        <span
+          className="w-3 h-3 rounded-xs border border-slate-500 shrink-0 inline-block"
+          style={{ backgroundColor: resolveColorHex(colorName) }}
+        />
+        <span>{colorName}</span>
+      </span>
     );
   };
 
@@ -226,7 +230,7 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
             </h2>
           </div>
           <p className="text-xs font-medium text-slate-700 mt-0.5 truncate">
-            Tách Standard PN · Tra tài liệu ESPM gốc eDOC ({espmDocuments.length} mục
+            Chuẩn Airbus ESPM 20-48-21-01 &amp; 20-48-25-01 · eDOC ({espmDocuments.length} mục
             {espmFsnLabel ? ` · ${espmFsnLabel}` : ''})
           </p>
         </div>
@@ -263,34 +267,87 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
         </div>
       </div>
 
+      {/* Sub-tab Switcher: ESPM Contact / M39029 BIN Code / DMC Tool Library */}
+      <div className="shrink-0 px-3.5 sm:px-5 py-2 bg-slate-100 border-b border-slate-300 flex items-center gap-1.5 overflow-x-auto">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('espm')}
+          className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+            activeSubTab === 'espm'
+              ? 'bg-sky-700 text-white shadow-xs'
+              : 'bg-white text-slate-800 border border-slate-300 hover:border-slate-500'
+          }`}
+        >
+          Tra Contact ESPM
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('bin')}
+          className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+            activeSubTab === 'bin'
+              ? 'bg-sky-700 text-white shadow-xs'
+              : 'bg-white text-slate-800 border border-slate-300 hover:border-slate-500'
+          }`}
+        >
+          Tra BIN Code (M39029)
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('library')}
+          className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+            activeSubTab === 'library'
+              ? 'bg-sky-700 text-white shadow-xs'
+              : 'bg-white text-slate-800 border border-slate-300 hover:border-slate-500'
+          }`}
+        >
+          Thư viện Tool DMC (Ảnh thực tế)
+        </button>
+      </div>
+
       {/* Body */}
       <div className="p-3.5 sm:p-5 space-y-4 pb-10">
+        {activeSubTab === 'bin' && (
+          <DmcBinDecoderView
+            initialQuery={directBinMatch ? directBinMatch.bin : ''}
+            onSelectContactForEspm={(pn) => {
+              onContactPnChange(pn);
+              setActiveSubTab('espm');
+            }}
+          />
+        )}
+
+        {activeSubTab === 'library' && <DmcToolLibraryView />}
+
+        {activeSubTab === 'espm' && (
+        <>
         {/* Context Wire Strip */}
         {contextWire && (
           <div className="px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-mono flex flex-wrap items-center justify-between gap-2">
             <div className="text-slate-900 font-semibold">
               <span className="text-sky-800 font-extrabold">{contextWire.localFin}</span>
-              <span className="text-slate-500 mx-1.5">·</span>
+              <span className="text-slate-400 mx-1.5">·</span>
               <span className="font-bold text-slate-950">Wire {contextWire.wireNumber}</span>
-              <span className="text-slate-500 mx-1.5">·</span>
+              <span className="text-slate-400 mx-1.5">·</span>
               <span className="text-amber-800 font-bold">
                 {contextWire.localPlug}/{contextWire.localPin}
               </span>
-              <span className="text-slate-500 mx-1.5">·</span>
-              <span className="text-slate-800">
-                {contextWire.wireType}
-                {contextWire.wireColorSuffix ? `/${contextWire.wireColorSuffix}` : ''}
-              </span>
+              {wireAwgNum && (
+                <>
+                  <span className="text-slate-400 mx-1.5">·</span>
+                  <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-extrabold">
+                    AWG {wireAwgNum}
+                  </span>
+                </>
+              )}
             </div>
             <span className="text-[11px] font-sans font-semibold text-slate-700">
-              {contextWire.contactSource === 'EDOC'
-                ? 'Nguồn: eDOC AWL'
-                : 'Nhập mã Contact PN từ AWL vào ô dưới để tra ESPM'}
+              {contextWire.wireType}
+              {contextWire.wireColorSuffix ? `/${contextWire.wireColorSuffix}` : ''}
             </span>
           </div>
         )}
 
-        {/* Contact PN Input + Preset Switcher */}
+        {/* Contact PN Input + Verified Quick Presets */}
         <div className="space-y-2">
           <div className="relative">
             <Search className="w-4 h-4 text-sky-700 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -301,7 +358,7 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
                 onContactPnChange(e.target.value);
                 setManualQueryOverride('');
               }}
-              placeholder="Nhập Contact PN đầy đủ (VD: EN3155-018M1618, EN3155-019F1618)..."
+              placeholder="Nhập Contact PN (VD: EN3155-016M2222, EN3155-018M1618, NSA938152SA2000)..."
               className="w-full h-12 pl-10 pr-24 bg-white border-2 border-slate-300 focus:border-sky-700 rounded-xl text-base sm:text-sm font-mono font-bold text-slate-950 placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
             />
             <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-mono font-bold text-slate-700">
@@ -313,7 +370,7 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
             <span className="text-[11px] font-bold text-slate-700 shrink-0 mr-0.5">
               Mẫu:
             </span>
-            {ESPM_QUICK_PRESETS.slice(0, compact ? 5 : 8).map((preset) => {
+            {ESPM_QUICK_PRESETS.slice(0, compact ? 5 : 10).map((preset) => {
               const active = decoded.rawPn === preset.pn;
               return (
                 <button
@@ -337,23 +394,23 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
           </div>
         </div>
 
-        {/* Standard PN Extraction Breakdown */}
+        {/* Standard PN Breakdown Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-px bg-slate-300 border border-slate-300 rounded-xl overflow-hidden">
           <div className="bg-white p-2.5">
-            <div className="text-[11px] font-bold text-slate-700">Contact PN đầy đủ</div>
+            <div className="text-[11px] font-bold text-slate-600">Contact PN</div>
             <div className="text-sm font-mono font-extrabold text-slate-950 mt-0.5 truncate">
               {decoded.rawPn}
             </div>
           </div>
           <div className="bg-white p-2.5">
-            <div className="text-[11px] font-bold text-slate-700">ESPM Standard PN</div>
+            <div className="text-[11px] font-bold text-slate-600">Standard PN / Item</div>
             <div className="text-sm font-mono font-extrabold text-sky-800 mt-0.5 flex items-center gap-1.5">
-              <span>{decoded.standardPn}</span>
+              <span className="truncate">{decoded.standardPn}</span>
               <button
                 type="button"
                 onClick={() => handleCopy('STD_PN', decoded.standardPn)}
                 title="Copy Standard PN"
-                className="text-slate-600 hover:text-slate-950"
+                className="text-slate-500 hover:text-slate-950 shrink-0"
               >
                 {copiedKey === 'STD_PN' ? (
                   <Check className="w-3.5 h-3.5 text-emerald-700" />
@@ -364,21 +421,430 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
             </div>
           </div>
           <div className="bg-white p-2.5">
-            <div className="text-[11px] font-bold text-slate-700">Loại tiếp điểm</div>
+            <div className="text-[11px] font-bold text-slate-600">Loại / Size</div>
             <div className="text-xs font-mono font-bold text-slate-950 mt-1">
-              {decoded.genderLabel}
+              {decoded.gender === 'M' ? 'Male (Pin)' : 'Female (Socket)'} · Sz {decoded.contactSize}
+              {decoded.isReducedOrEnlargedBarrel ? `/${decoded.wireBarrelSize}` : ''}
             </div>
           </div>
           <div className="bg-white p-2.5">
-            <div className="text-[11px] font-bold text-slate-700">Cỡ Cavity / Barrel</div>
-            <div className="text-xs font-mono font-bold text-slate-950 mt-1">
-              Size {decoded.contactSize} / Barrel {decoded.wireBarrelSize}
-              {decoded.isReducedOrEnlargedBarrel && (
-                <span className="text-amber-800 ml-1">(Biến cỡ)</span>
-              )}
+            <div className="text-[11px] font-bold text-slate-600">Cỡ dây cho phép</div>
+            <div className="text-xs font-mono font-bold text-slate-950 mt-1 truncate">
+              {decoded.permittedWireGauge}
             </div>
           </div>
         </div>
+
+        {/* ==================== VERIFICATION STATUS BANNER ==================== */}
+        {decoded.officialVerified ? (
+          <div className="rounded-xl border border-emerald-300 bg-emerald-50/80 px-3.5 py-2.5 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
+                <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>Đã đối chiếu chính xác theo {decoded.officialSource}</span>
+              </div>
+              <span className="font-mono text-[11px] font-bold text-emerald-900">
+                {decoded.family.tempClass}
+              </span>
+            </div>
+            <div className="text-xs font-bold text-slate-950">{decoded.family.title}</div>
+            <p className="text-xs text-slate-800 leading-relaxed">{decoded.family.barrelNote}</p>
+            {decoded.supersededBy && (
+              <div className="text-xs font-semibold text-amber-900 bg-amber-100/80 border border-amber-300 rounded-lg px-2.5 py-1.5">
+                Lưu ý thay thế (Superseded): Mã mới tương đương là{' '}
+                <span className="font-mono font-extrabold">{decoded.supersededBy}</span>
+              </div>
+            )}
+            {decoded.cautionNote && (
+              <div className="flex items-start gap-2 text-xs font-semibold text-amber-950 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>{decoded.cautionNote}</span>
+              </div>
+            )}
+          </div>
+        ) : directBinMatch ? (
+          <div className="rounded-xl border-2 border-emerald-400 bg-emerald-50/80 px-3.5 py-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-950">
+                <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>Khớp mã M39029 BIN {directBinMatch.bin} theo DMC Tooling Guide</span>
+              </div>
+              <div className="inline-flex items-center gap-1">
+                {decodeBinDigits(directBinMatch.bin).map((b, i) => (
+                  <span
+                    key={i}
+                    title={`${b.digit} - ${b.nameEn}`}
+                    className="w-4 h-4 rounded-xs border border-slate-500 inline-block"
+                    style={{ backgroundColor: b.hex }}
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="text-xs font-mono font-extrabold text-slate-950">
+              {directBinMatch.m39029Pn} · {directBinMatch.contactType} Size {directBinMatch.size}
+            </div>
+            <div className="text-xs font-semibold text-slate-800">{directBinMatch.connectorSeries}</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs pt-1">
+              <div className="bg-white rounded-lg border border-emerald-200 p-2">
+                <span className="text-[11px] font-bold text-slate-600 block">Kìm ép + Positioner (DMC):</span>
+                <span className="font-mono font-extrabold text-sky-900">{directBinMatch.crimpToolPrimary}</span>
+                {directBinMatch.crimpToolAlt && (
+                  <span className="font-mono text-[11px] text-slate-700 block">{directBinMatch.crimpToolAlt}</span>
+                )}
+              </div>
+              <div className="bg-white rounded-lg border border-emerald-200 p-2">
+                <span className="text-[11px] font-bold text-slate-600 block">Tool Cắm / Rút:</span>
+                <span className="font-mono font-extrabold text-slate-950">{directBinMatch.insRemTool}</span>
+                {directBinMatch.dmcMetalTool && (
+                  <span className="font-mono text-[11px] text-slate-700 block">DMC Kim loại: {directBinMatch.dmcMetalTool}</span>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl border-2 border-amber-300 bg-amber-50 px-3.5 py-3 space-y-1.5">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-1">
+                <div className="text-xs font-extrabold text-amber-950">
+                  {decoded.family.espmChapter} — Chưa nạp bảng PDF chi tiết cho chương này
+                </div>
+                <p className="text-xs text-slate-800 leading-relaxed">
+                  {decoded.unverifiedChapterNote}
+                </p>
+                <div className="text-[11px] font-mono font-semibold text-slate-700">
+                  Dòng giắc dự kiến: {decoded.family.matingSeries}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== VERIFIED OFFICIAL AIRBUS TABLES ==================== */}
+        {decoded.officialVerified && (
+          <div className="space-y-4">
+            {/* SVG Cross-section Schematic */}
+            <ContactDiagramSvg decoded={decoded} />
+
+            {/* 1. COLOR IDENTIFICATION TABLE */}
+            {decoded.colorRingRows.length > 0 && (
+              <section className="bg-white border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-300 flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                    1. Vòng màu nhận diện (Color Rings)
+                  </h3>
+                  <span className="font-mono text-[11px] font-bold text-slate-700">
+                    Item {decoded.itemCode}
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-700">
+                        <th className="py-2 px-3">Chuẩn</th>
+                        <th className="py-2 px-3">Ring A</th>
+                        <th className="py-2 px-3">Ring B</th>
+                        <th className="py-2 px-3">Ring C</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {decoded.colorRingRows.map((row, idx) => (
+                        <tr key={idx}>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-800 whitespace-nowrap">
+                            {row.spec}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">{renderColorPill(row.ringA)}</td>
+                          <td className="py-2 px-3 whitespace-nowrap">{renderColorPill(row.ringB)}</td>
+                          <td className="py-2 px-3 whitespace-nowrap">{renderColorPill(row.ringC)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* 2. INSERTION / EXTRACTION TOOLS TABLE */}
+            {decoded.insertionExtractionRows.length > 0 && (
+              <section className="bg-white border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-300 flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                    2. Tool Cắm / Rút (Insertion &amp; Extraction)
+                  </h3>
+                  <span className="font-mono text-[11px] font-bold text-slate-700">
+                    {decoded.family.releaseType}
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-200">
+                  {decoded.insertionExtractionRows.map((row, idx) => (
+                    <div
+                      key={idx}
+                      className="px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-slate-50"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-900 font-mono">
+                            {row.characteristics}
+                          </span>
+                          <span className="text-sky-900">{row.utilization}</span>
+                          <span className="text-slate-500">· {row.norm}</span>
+                        </div>
+                        <div className="text-xs font-mono font-extrabold text-sky-800 break-words flex flex-wrap items-center gap-1.5">
+                          <span>{row.pn}</span>
+                          {(() => {
+                            const dmcEq = resolveDmcEquivalent(row.pn);
+                            return dmcEq ? (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-950 text-[10px] font-bold">
+                                DMC: {dmcEq.dmcPn}
+                              </span>
+                            ) : null;
+                          })()}
+                        </div>
+                        <div className="text-[11px] font-semibold text-slate-800 flex items-center gap-1.5">
+                          <span>Màu:</span>
+                          {renderColorPill(row.color)}
+                        </div>
+                        {row.note && (
+                          <div className="text-[11px] font-semibold text-amber-900">{row.note}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(`IE_${idx}`, row.pn)}
+                        title={`Copy ${row.pn}`}
+                        className="shrink-0 min-w-[36px] min-h-[36px] rounded-lg border border-slate-300 bg-slate-50 hover:border-sky-700 text-slate-700 flex items-center justify-center"
+                      >
+                        {copiedKey === `IE_${idx}` ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-700" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* 3. WIRE STRIPPING TABLE */}
+            {decoded.strippingRows.length > 0 && (
+              <section className="bg-white border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-300 flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                    3. Tuốt dây (Wire Stripping)
+                  </h3>
+                  <span className="font-mono text-[11px] font-bold text-slate-700">
+                    ESPM 20-33
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-200">
+                  {decoded.strippingRows.map((row, idx) => (
+                    <div
+                      key={idx}
+                      className="px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-slate-50"
+                    >
+                      <div className="min-w-0 space-y-0.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-slate-800">{row.wireGauge}</span>
+                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 font-mono font-extrabold">
+                            Chiều dài: {row.lengthMm}
+                          </span>
+                        </div>
+                        <div className="font-mono font-bold text-slate-950">
+                          {row.norm}: {row.pn}
+                        </div>
+                        {(row.die || row.color) && (
+                          <div className="text-[11px] font-semibold text-slate-700 flex flex-wrap items-center gap-1.5">
+                            {row.die && <span>Lưỡi/Die: <strong className="font-mono text-slate-950">{row.die}</strong></span>}
+                            {row.color && (
+                              <>
+                                <span>·</span>
+                                {renderColorPill(row.color)}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(`ST_${idx}`, `${row.pn}${row.die ? ` / ${row.die}` : ''}`)}
+                        title="Copy Stripping Tool"
+                        className="shrink-0 min-w-[36px] min-h-[36px] rounded-lg border border-slate-300 bg-slate-50 hover:border-sky-700 text-slate-700 flex items-center justify-center"
+                      >
+                        {copiedKey === `ST_${idx}` ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-700" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* 4. HAND CRIMPING TOOL MATRIX */}
+            {decoded.crimpingRows.length > 0 && (
+              <section className="bg-white border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-300 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                    4. Bảng Kìm ép cốt &amp; Selector (Hand Crimping)
+                  </h3>
+                  {wireAwgNum && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-700 text-white font-mono text-[11px] font-bold">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Đang đánh dấu AWG {wireAwgNum}
+                    </span>
+                  )}
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-700">
+                        <th className="py-2 px-3">AWG</th>
+                        <th className="py-2 px-3">Kìm ép (Tool P/N)</th>
+                        <th className="py-2 px-3">Turret / Positioner</th>
+                        <th className="py-2 px-3">Màu</th>
+                        <th className="py-2 px-3 text-center">Selector</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {decoded.crimpingRows.map((row, idx) => {
+                        const isMatched = doesCrimpingGaugeMatch(row.wireGauge, wireAwgNum);
+                        return (
+                          <tr
+                            key={idx}
+                            className={isMatched ? 'bg-sky-50/90' : 'hover:bg-slate-50'}
+                          >
+                            <td className="py-2 px-3 font-mono font-extrabold text-slate-950 whitespace-nowrap">
+                              {row.wireGauge}
+                              {isMatched && (
+                                <span className="ml-1.5 text-[10px] font-sans font-bold text-sky-800">
+                                  ★
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono font-bold text-sky-900 whitespace-nowrap">
+                              <div>{row.toolPn}</div>
+                              {(() => {
+                                const eq = resolveDmcEquivalent(row.toolPn);
+                                return eq ? (
+                                  <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-sky-100 text-sky-950 text-[10px] font-extrabold">
+                                    DMC {eq.dmcPn}
+                                  </span>
+                                ) : (
+                                  <span className="block text-[10px] font-normal text-slate-500">
+                                    {row.toolNorm}
+                                  </span>
+                                );
+                              })()}
+                            </td>
+                            <td className="py-2 px-3 font-mono font-bold text-slate-950">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{row.posPn}</span>
+                                {(() => {
+                                  const eq = resolveDmcEquivalent(row.posPn);
+                                  return eq ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-950 text-[10px] font-extrabold">
+                                      DMC {eq.dmcPn}
+                                    </span>
+                                  ) : null;
+                                })()}
+                              </div>
+                              <span className="text-[10px] font-normal text-slate-500">
+                                {row.posNorm}
+                              </span>
+                              {row.note && (
+                                <div className="text-[10px] font-sans font-semibold text-amber-900 mt-0.5">
+                                  {row.note}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              {renderColorPill(row.posColor)}
+                            </td>
+                            <td className="py-2 px-3 text-center whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center justify-center min-w-[28px] h-7 px-2 rounded-lg font-mono font-extrabold ${
+                                  isMatched
+                                    ? 'bg-sky-700 text-white'
+                                    : 'bg-slate-200 text-slate-950'
+                                }`}
+                              >
+                                {row.selector}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* 5. USE WITH & SEALING NOTES */}
+            {(decoded.useWith || decoded.sealingNote) && (
+              <section className="bg-white border border-slate-300 rounded-xl overflow-hidden text-xs">
+                <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-300">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                    5. Phạm vi sử dụng (Use With) &amp; Bọc kín (Sealing)
+                  </h3>
+                </div>
+                <div className="divide-y divide-slate-200">
+                  {decoded.useWith?.plug && (
+                    <div className="px-3.5 py-2.5">
+                      <div className="text-[11px] font-bold text-slate-600">Plug:</div>
+                      <div className="font-mono font-semibold text-slate-950 mt-0.5 leading-relaxed">
+                        {decoded.useWith.plug}
+                      </div>
+                    </div>
+                  )}
+                  {decoded.useWith?.receptacle && (
+                    <div className="px-3.5 py-2.5">
+                      <div className="text-[11px] font-bold text-slate-600">Receptacle:</div>
+                      <div className="font-mono font-semibold text-slate-950 mt-0.5 leading-relaxed">
+                        {decoded.useWith.receptacle}
+                      </div>
+                    </div>
+                  )}
+                  {decoded.useWith?.other && (
+                    <div className="px-3.5 py-2.5">
+                      <div className="text-[11px] font-bold text-slate-600">
+                        Modules / Terminal Blocks / Relay Bases / Splices:
+                      </div>
+                      <div className="font-mono font-semibold text-slate-950 mt-0.5 leading-relaxed">
+                        {decoded.useWith.other}
+                      </div>
+                    </div>
+                  )}
+                  {decoded.useWith?.dummyContact && (
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-600">Dummy Contact:</span>
+                      <span className="font-mono font-extrabold text-sky-900">
+                        {decoded.useWith.dummyContact}
+                      </span>
+                    </div>
+                  )}
+                  {decoded.sealingNote && (
+                    <div className="px-3.5 py-2.5 bg-slate-50">
+                      <div className="text-[11px] font-bold text-slate-600">Sealing Sleeve:</div>
+                      <div className="text-slate-900 font-medium mt-0.5 leading-relaxed">
+                        {decoded.sealingNote}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+            {/* 6. MATCHED REAL-PHOTO DMC TOOLS + GO/NO-GO GAGE + PULL TEST */}
+            <DmcMatchedToolsStrip
+              tools={matchedDmcTools}
+              wireAwg={wireAwgNum}
+              onOpenToolLibrary={() => setActiveSubTab('library')}
+            />
+          </div>
+        )}
 
         {/* ==================== REAL OFFICIAL AIRBUS ESPM DOCUMENTS FROM eDOC ==================== */}
         <section className="bg-white border border-slate-300 rounded-2xl overflow-hidden">
@@ -395,14 +861,13 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
               </span>
             </div>
 
-            {/* Independent ESPM Manual Search Bar */}
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={manualQueryOverride}
                 onChange={(e) => setManualQueryOverride(e.target.value)}
-                placeholder={`Tìm trực tiếp trong ${espmDocuments.length} mục ESPM gốc (VD: EN3155-018, M81969, 20-48-21)...`}
+                placeholder={`Tìm trực tiếp trong ${espmDocuments.length} mục ESPM gốc (VD: EN3155-016, E0170, 20-48-24)...`}
                 className="w-full h-10 pl-9 pr-9 bg-white border border-slate-300 focus:border-sky-700 rounded-xl text-sm sm:text-xs font-mono font-semibold text-slate-950 placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
               />
               {manualQueryOverride && (
@@ -446,8 +911,8 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
           ) : espmHits.length === 0 ? (
             <div className="p-4 text-xs text-slate-600">
               Không tìm thấy mục nào trong ESPM gốc chứa "{effectiveDocQuery}". Thử gõ mã chuẩn
-              như <span className="font-mono font-bold">EN3155-018</span>,{' '}
-              <span className="font-mono font-bold">M81969</span> hoặc{' '}
+              như <span className="font-mono font-bold">EN3155-016</span>,{' '}
+              <span className="font-mono font-bold">EN3155-018</span> hoặc{' '}
               <span className="font-mono font-bold">20-48-21</span>.
             </div>
           ) : (
@@ -484,124 +949,8 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
             </div>
           )}
         </section>
-
-        {/* Contact Structural Summary */}
-        <div className="text-xs text-slate-900 leading-relaxed space-y-1 px-0.5">
-          <div className="font-bold text-slate-950">{decoded.family.title}</div>
-          <div className="text-slate-700 font-mono font-semibold text-[11px]">
-            {decoded.family.espmChapter} · {decoded.family.tempClass} · {decoded.family.plating}
-          </div>
-          <p className="text-slate-800 font-medium pt-0.5">{decoded.family.barrelNote}</p>
-        </div>
-
-        {/* Technical SVG Schematic */}
-        <ContactDiagramSvg decoded={decoded} />
-
-        {/* Main Grid: Tooling Table + Specs/Procedure */}
-        <div className={compact ? 'space-y-4' : 'grid grid-cols-1 xl:grid-cols-12 gap-5'}>
-          {/* ESPM Tooling Specification Table */}
-          <div className={compact ? '' : 'xl:col-span-7'}>
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">
-                Bảng tra Tooling ESPM (Cavity Size {decoded.contactSize})
-              </h3>
-              <span className="text-[11px] font-mono font-bold text-slate-800">
-                Wire: {decoded.tooling.wireRangeAwg} ({decoded.tooling.wireCrossSectionMm2})
-              </span>
-            </div>
-
-            <div className="border border-slate-300 rounded-xl overflow-hidden divide-y divide-slate-300">
-              {toolingRows.map((row) => (
-                <div
-                  key={row.key}
-                  className="bg-white hover:bg-slate-50 px-3 py-2.5 flex items-start justify-between gap-3 transition-colors"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="text-[11px] font-bold text-slate-700">{row.category}</div>
-                    <div
-                      className={`text-xs font-mono font-extrabold break-words ${
-                        row.accent ? 'text-sky-800' : 'text-slate-950'
-                      }`}
-                    >
-                      {row.pn}
-                    </div>
-                    <div className="text-[11px] font-semibold text-slate-800">{row.detail}</div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(row.key, row.pn)}
-                    title={`Copy ${row.pn}`}
-                    className="shrink-0 mt-0.5 min-w-[36px] min-h-[36px] rounded-lg border border-slate-300 bg-slate-50 hover:border-sky-700 text-slate-700 hover:text-slate-950 flex items-center justify-center transition-colors"
-                  >
-                    {copiedKey === row.key ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-700" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Right/Lower Column: Material Specs + B2 5-Step Procedure */}
-          <div className={compact ? 'space-y-4' : 'xl:col-span-5 space-y-4'}>
-            <div className="border border-slate-300 rounded-xl bg-white divide-y divide-slate-300 text-xs overflow-hidden">
-              <div className="px-3 py-2.5 flex items-center justify-between">
-                <span className="font-bold text-slate-700">Vòng màu nhận diện</span>
-                <span className="flex items-center gap-2 font-mono font-bold text-slate-950">
-                  {decoded.tooling.colorBands.map((b, i) => (
-                    <span key={`${b.name}-${i}`} className="inline-flex items-center gap-1">
-                      <span
-                        className="w-2.5 h-2.5 rounded-xs border border-slate-600 inline-block"
-                        style={{ backgroundColor: b.hex }}
-                      />
-                      {b.name}
-                    </span>
-                  ))}
-                </span>
-              </div>
-              <div className="px-3 py-2.5 flex items-center justify-between gap-3">
-                <span className="font-bold text-slate-700 shrink-0">Dòng Connector</span>
-                <span className="font-mono font-semibold text-right text-slate-950">
-                  {decoded.family.matingSeries}
-                </span>
-              </div>
-              <div className="px-3 py-2.5 flex items-center justify-between gap-3">
-                <span className="font-bold text-slate-700 shrink-0">Vật liệu / Lớp mạ</span>
-                <span className="font-mono font-semibold text-right text-slate-950">
-                  {decoded.family.baseMaterial} · {decoded.family.plating}
-                </span>
-              </div>
-              <div className="px-3 py-2.5 flex items-center justify-between gap-3">
-                <span className="font-bold text-slate-700 shrink-0">Selector theo AWG</span>
-                <span className="font-mono text-right text-sky-800 font-extrabold">
-                  {decoded.recommendedSelector}
-                </span>
-              </div>
-            </div>
-
-            <div className="border border-slate-300 rounded-xl bg-white overflow-hidden">
-              <div className="px-3 py-2.5 border-b border-slate-300 bg-slate-100 flex items-center gap-2 text-xs font-bold text-slate-950">
-                <BookOpen className="w-3.5 h-3.5 text-sky-700" />
-                Quy trình B2 rút &amp; ép cốt theo ESPM
-              </div>
-              <ol className="divide-y divide-slate-200">
-                {b2Steps.map((item) => (
-                  <li key={item.step} className="px-3 py-2.5 text-xs flex gap-2.5">
-                    <span className="font-mono text-[11px] font-extrabold text-sky-800 shrink-0 pt-0.5">
-                      {item.step}
-                    </span>
-                    <div className="space-y-0.5">
-                      <div className="font-bold text-slate-950">{item.title}</div>
-                      <div className="text-slate-800 font-medium leading-relaxed">{item.desc}</div>
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            </div>
-          </div>
-        </div>
+        </>
+        )}
       </div>
 
       {/* ==================== FULL OFFICIAL ESPM DOCUMENT READER MODAL ==================== */}
@@ -637,7 +986,6 @@ export const EspmToolingView: React.FC<EspmToolingViewProps> = ({
               </button>
             </div>
 
-            {/* Filter lines inside the opened ESPM document */}
             <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 shrink-0">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />

@@ -149,18 +149,23 @@ export const ContactDiagramSvg: React.FC<ContactDiagramSvgProps> = ({ decoded })
           strokeWidth="1"
         />
 
-        {bands.map((band, idx) => (
-          <rect
-            key={`${band.name}-${idx}`}
-            x={226 + idx * 24}
-            y="61.5"
-            width="13"
-            height="41"
-            fill={band.hex}
-            stroke="#334155"
-            strokeWidth="0.6"
-          />
-        ))}
+        {bands.map((band, idx) => {
+          const spacing = 24;
+          const totalWidth = bands.length * 13 + (bands.length - 1) * (spacing - 13);
+          const startX = 210 + (116 - totalWidth) / 2;
+          return (
+            <rect
+              key={`${band.name}-${idx}`}
+              x={startX + idx * spacing}
+              y="61.5"
+              width="13"
+              height="41"
+              fill={band.hex}
+              stroke="#334155"
+              strokeWidth="0.6"
+            />
+          );
+        })}
 
         {/* Transition Taper */}
         <polygon
@@ -241,7 +246,7 @@ export const ContactDiagramSvg: React.FC<ContactDiagramSvgProps> = ({ decoded })
           fontWeight="600"
           fontFamily="JetBrains Mono, monospace"
         >
-          {decoded.tooling.wireRangeAwg.split('(')[0].trim()}
+          {decoded.permittedWireGauge.split('(')[0].trim()}
         </text>
 
         {/* Rear-Release Extraction Tool Direction Arrow */}
@@ -261,7 +266,7 @@ export const ContactDiagramSvg: React.FC<ContactDiagramSvgProps> = ({ decoded })
           fontWeight="600"
           fontFamily="JetBrains Mono, monospace"
         >
-          EXTRACT TOOL ({decoded.tooling.insertExtractPlasticPn.split(' ')[0]})
+          EXTRACT ({decoded.tooling.insertExtractPlasticPn.split(' ')[0]})
         </text>
 
         {/* ==================== 5. ENGINEERING DIMENSION CALLOUTS ==================== */}
@@ -275,7 +280,7 @@ export const ContactDiagramSvg: React.FC<ContactDiagramSvgProps> = ({ decoded })
           fontWeight="600"
           fontFamily="JetBrains Mono, monospace"
         >
-          {isMale ? `PIN TIP · SZ ${decoded.contactSize}` : `CLOSED-ENTRY SOCKET · SZ ${decoded.contactSize}`}
+          {isMale ? `PIN TIP · SZ ${decoded.contactSize}` : `SOCKET · SZ ${decoded.contactSize}`}
         </text>
 
         <line x1="198" y1="60" x2="198" y2="28" stroke="#0284c7" strokeWidth="1" />
@@ -291,9 +296,9 @@ export const ContactDiagramSvg: React.FC<ContactDiagramSvgProps> = ({ decoded })
           RETENTION CLIP
         </text>
 
-        <line x1="262" y1="60" x2="262" y2="41" stroke="#64748b" strokeWidth="1" />
+        <line x1="268" y1="60" x2="268" y2="41" stroke="#64748b" strokeWidth="1" />
         <text
-          x="292"
+          x="296"
           y="36"
           textAnchor="middle"
           fill="#334155"
@@ -301,7 +306,9 @@ export const ContactDiagramSvg: React.FC<ContactDiagramSvgProps> = ({ decoded })
           fontWeight="600"
           fontFamily="JetBrains Mono, monospace"
         >
-          COLOR BANDS ({bands.map((b) => b.name[0]).join('-')})
+          {bands.length > 0
+            ? `COLOR RINGS (${bands.map((b) => b.name).join(' / ')})`
+            : 'NO COLOR RINGS'}
         </text>
 
         {/* Bottom Callouts */}

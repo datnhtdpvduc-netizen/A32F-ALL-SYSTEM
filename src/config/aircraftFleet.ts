@@ -40,7 +40,7 @@ export interface EdocFsnPackage {
 
 export interface AircraftEdocMatch {
   pkg: EdocFsnPackage | null;
-  matchType: 'EXACT' | 'RANGE' | 'BATCH' | 'NONE';
+  matchType: 'EXACT' | 'RANGE' | 'BATCH' | 'FLEET' | 'NONE';
 }
 
 const CUSTOM_FLEET_STORAGE_KEY = 'vjc_custom_aircraft_fleet_v2';
@@ -309,8 +309,8 @@ export function groupLocalEdocPackages(
  * Matches an aircraft (by its FSN & Airbus Lô FSN) to the best available eDOC package:
  * 1. Exact FSN package (e.g. VN-A643 FSN 321 -> A320_FSN321_*)
  * 2. Explicit range package covering this FSN (e.g. A320_FSN301-350_*)
- * 3. Same Airbus Lô FSN batch package (e.g. VN-A644 FSN 322 in Lô 301-350 -> FSN321 package)
- * 4. NONE (prevents displaying wrong-batch aircraft wiring!)
+ * 3. Same Airbus Lô FSN batch package (50-unit VJC batch)
+ * 4. Fleet-wide VJC eDOC package (when a unified VJC eDOC export covers the whole fleet)
  */
 export function resolveEdocPackageForAircraft(
   aircraft: AircraftFleetEntry,
@@ -339,7 +339,8 @@ export function resolveEdocPackageForAircraft(
   );
   if (sameBatch) return { pkg: sameBatch, matchType: 'BATCH' };
 
-  return { pkg: null, matchType: 'NONE' };
+  // 4. Unified VJC fleet eDOC package (covers all FSNs in the VJC fleet)
+  return { pkg: usable[0], matchType: 'FLEET' };
 }
 
 export function loadCustomFleetEntries(): AircraftFleetEntry[] {

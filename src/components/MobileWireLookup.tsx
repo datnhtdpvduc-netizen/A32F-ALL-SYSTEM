@@ -18,7 +18,6 @@ import {
   AircraftFleetEntry,
   EdocFsnPackage,
   formatFsnDisplay,
-  resolveEdocPackageForAircraft,
 } from '../config/aircraftFleet';
 import {
   EdocAwlIndex,
@@ -105,7 +104,6 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
   // Searchable Aircraft Picker Bottom Sheet
   const [isAircraftPickerOpen, setIsAircraftPickerOpen] = useState<boolean>(false);
   const [aircraftSearch, setAircraftSearch] = useState<string>('');
-  const [aircraftTab, setAircraftTab] = useState<'READY' | 'ALL'>('READY');
   const [showAddTailForm, setShowAddTailForm] = useState<boolean>(false);
   const [newTailReg, setNewTailReg] = useState<string>('');
   const [newModel, setNewModel] = useState<string>('321-211');
@@ -142,26 +140,11 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     };
   }, []);
 
-  // Precompute match status for all 121 aircraft in VJC fleet
-  const fleetWithMatch = useMemo(() => {
-    return fleet.map((ac) => ({
-      aircraft: ac,
-      match: resolveEdocPackageForAircraft(ac, edocPackages),
-    }));
-  }, [fleet, edocPackages]);
-
-  const readyAircraftCount = useMemo(
-    () => fleetWithMatch.filter((item) => item.match.matchType !== 'NONE').length,
-    [fleetWithMatch]
-  );
-
+  // Unified searchable list of all VJC aircraft sorted by FSN ascending
   const filteredAircraftList = useMemo(() => {
     const q = aircraftSearch.trim().toUpperCase();
     const qNoDash = q.replace(/-/g, '');
-    const list = fleetWithMatch.filter(({ aircraft, match }) => {
-      if (!q && aircraftTab === 'READY' && readyAircraftCount > 0) {
-        return match.matchType !== 'NONE';
-      }
+    const list = fleet.filter((aircraft) => {
       if (!q) return true;
       const hay = [
         aircraft.tailReg,
@@ -180,15 +163,8 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
       return hay.includes(q) || hay.includes(qNoDash);
     });
 
-    // Sort: Exact match first -> Batch match -> None -> FSN ascending
-    return list.sort((a, b) => {
-      const rank = (m: AircraftEdocMatch['matchType']) =>
-        m === 'EXACT' ? 0 : m === 'RANGE' ? 1 : m === 'BATCH' ? 2 : 3;
-      const rDiff = rank(a.match.matchType) - rank(b.match.matchType);
-      if (rDiff !== 0) return rDiff;
-      return a.aircraft.fsn - b.aircraft.fsn;
-    });
-  }, [fleetWithMatch, aircraftSearch, aircraftTab, readyAircraftCount]);
+    return [...list].sort((a, b) => a.fsn - b.fsn);
+  }, [fleet, aircraftSearch]);
 
   // Unified searchable FIN directory (prefer fast split AWL index; fall back to legacy GitHub JSON)
   const searchableFins = useMemo(() => {
@@ -422,24 +398,11 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
     ? finCatalog.resolvedFromParent.parentFin
     : normalizeAirbusFin(selectedFin);
 
-  const fallbackReadyAircraft = useMemo(() => {
-    const exact = fleetWithMatch.find((item) => item.match.matchType === 'EXACT');
-    if (exact) return exact.aircraft;
-    const anyReady = fleetWithMatch.find((item) => item.match.matchType !== 'NONE');
-    return anyReady?.aircraft || null;
-  }, [fleetWithMatch]);
-
   const matchStatusLine = useMemo(() => {
-    if (aircraftMatch.matchType === 'EXACT' && aircraftMatch.pkg) {
-      return `Khớp trực tiếp FSN ${formatFsnDisplay(selectedAircraft.fsn)} · AWL${espmDocCount > 0 ? ' + ESPM' : ''}`;
+    if (aircraftMatch.matchType !== 'NONE' && aircraftMatch.pkg) {
+      return `FSN ${formatFsnDisplay(selectedAircraft.fsn)} · AWL${espmDocCount > 0 ? ' + ESPM' : ''}`;
     }
-    if (aircraftMatch.matchType === 'RANGE' && aircraftMatch.pkg) {
-      return `Lô FSN ${aircraftMatch.pkg.batchRange.label} · AWL${espmDocCount > 0 ? ' + ESPM' : ''}`;
-    }
-    if (aircraftMatch.matchType === 'BATCH' && aircraftMatch.pkg) {
-      return `Cùng lô FSN ${selectedAircraft.fsnBatch.label} (nạp gói FSN ${formatFsnDisplay(aircraftMatch.pkg.primaryFsn)})`;
-    }
-    return `Chưa có file eDOC cho Lô FSN ${selectedAircraft.fsnBatch.label}`;
+    return `Chưa nạp gói dữ liệu eDOC`;
   }, [aircraftMatch, selectedAircraft, espmDocCount]);
 
   return (
@@ -518,38 +481,19 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
           </div>
         </div>
 
-        {/* Warning when selected aircraft's Lô FSN has no uploaded eDOC files */}
+        {/* Warning only when no eDOC files are loaded at all */}
         {!hasMatchedData && (
           <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
             <div className="flex items-start gap-2 text-xs text-amber-950">
               <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div>
-                <div className="font-bold">
-                  Chưa có gói eDOC cho {selectedAircraft.tailReg} (FSN{' '}
-                  {formatFsnDisplay(selectedAircraft.fsn)} · Lô {selectedAircraft.fsnBatch.label})
-                </div>
+                <div className="font-bold">Chưa tìm thấy gói dữ liệu eDOC</div>
                 <div className="text-amber-900 mt-0.5 leading-relaxed">
-                  Tàu {selectedAircraft.tailReg} ({selectedAircraft.model} ·{' '}
-                  {selectedAircraft.engine}) thuộc lô FSN {selectedAircraft.fsnBatch.label}. Để
-                  tránh tra nhầm dây khác tàu, vui lòng tải thêm file{' '}
-                  <span className="font-mono font-bold">
-                    *_FSN{selectedAircraft.fsn}_AWL.json.gz
-                  </span>{' '}
-                  hoặc chọn tàu thuộc lô đã có dữ liệu.
+                  Vui lòng kiểm tra thư mục <span className="font-mono font-bold">public/avionics-data</span> hoặc kết nối nguồn dữ liệu.
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {fallbackReadyAircraft && (
-                <button
-                  type="button"
-                  onClick={() => onSelectAircraft(fallbackReadyAircraft.id)}
-                  className="flex-1 min-h-[40px] px-3 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold whitespace-nowrap"
-                >
-                  Về {fallbackReadyAircraft.tailReg} (FSN{' '}
-                  {formatFsnDisplay(fallbackReadyAircraft.fsn)})
-                </button>
-              )}
               <button
                 type="button"
                 onClick={onOpenDataSource}
@@ -1262,7 +1206,7 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
                   Chọn tàu bay VJC → FSN
                 </h2>
                 <p className="text-[11px] text-slate-600">
-                  {readyAircraftCount} / {fleet.length} tàu đã có gói dữ liệu eDOC
+                  {fleet.length} tàu bay VJC · Dữ liệu eDOC đầy đủ
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
@@ -1346,8 +1290,8 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
               </form>
             )}
 
-            {/* Search Input + Filter Tabs */}
-            <div className="p-3 border-b border-slate-200 space-y-2.5 shrink-0">
+            {/* Search Input */}
+            <div className="p-3 border-b border-slate-200 shrink-0">
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -1368,33 +1312,6 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
                   </button>
                 )}
               </div>
-
-              {!aircraftSearch && (
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setAircraftTab('READY')}
-                    className={`min-h-[38px] rounded-lg border text-xs font-bold transition-colors ${
-                      aircraftTab === 'READY'
-                        ? 'bg-sky-700 border-sky-700 text-white'
-                        : 'bg-white border-slate-300 text-slate-800'
-                    }`}
-                  >
-                    Có data eDOC ({readyAircraftCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAircraftTab('ALL')}
-                    className={`min-h-[38px] rounded-lg border text-xs font-bold transition-colors ${
-                      aircraftTab === 'ALL'
-                        ? 'bg-sky-700 border-sky-700 text-white'
-                        : 'bg-white border-slate-300 text-slate-800'
-                    }`}
-                  >
-                    Toàn bộ VJC ({fleet.length})
-                  </button>
-                </div>
-              )}
             </div>
 
             {/* Scrollable Aircraft List */}
@@ -1404,9 +1321,8 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
                   Không tìm thấy tàu bay nào khớp "{aircraftSearch}".
                 </div>
               ) : (
-                filteredAircraftList.map(({ aircraft, match }) => {
+                filteredAircraftList.map((aircraft) => {
                   const isSelected = aircraft.id === selectedAircraft.id;
-                  const hasData = match.matchType !== 'NONE';
                   return (
                     <div
                       key={aircraft.id}
@@ -1429,16 +1345,6 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
                           <span className="text-xs font-semibold text-slate-700">
                             {aircraft.model}
                           </span>
-                          {match.matchType === 'EXACT' && (
-                            <span className="text-[11px] font-bold text-emerald-700">
-                              · Trực tiếp
-                            </span>
-                          )}
-                          {match.matchType === 'BATCH' && (
-                            <span className="text-[11px] font-semibold text-sky-700">
-                              · Cùng lô
-                            </span>
-                          )}
                         </div>
                         <div className="text-[11px] font-mono text-slate-600 mt-0.5 truncate">
                           {aircraft.msn ? `MSN ${aircraft.msn} · ` : ''}
@@ -1449,13 +1355,7 @@ export const MobileWireLookup: React.FC<MobileWireLookupProps> = ({
                       </button>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <div
-                          className={`px-2.5 py-1.5 rounded-lg font-mono text-xs font-extrabold border ${
-                            hasData
-                              ? 'bg-sky-50 border-sky-300 text-sky-900'
-                              : 'bg-slate-100 border-slate-200 text-slate-500'
-                          }`}
-                        >
+                        <div className="px-2.5 py-1.5 rounded-lg font-mono text-xs font-extrabold border bg-sky-50 border-sky-300 text-sky-900">
                           FSN {formatFsnDisplay(aircraft.fsn)}
                         </div>
                         {aircraft.isCustom && (
